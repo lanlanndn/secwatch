@@ -1,0 +1,149 @@
+#!/usr/bin/python3 -I
+"""Veille du journal d'événements Windows (toutes les 5 min) — équivalent de secwatch-journal.
+
+Événements suivis (identifiants stables, indépendants de la langue) :
+  Sécurité  4625 échec d'ouverture de session      → auth_fail
+            4740 compte verrouillé                  → auth_lock
+            4720/4722/4724/4725/4726/4732/4728/4738 → account (création, activation,
+                 réinitialisation de mot de passe, désactivation, suppression,
+                 ajout à un groupe, modification)
+  Système   2004 Resource-Exhaustion-Detector       → oom (mémoire virtuelle saturée)
+  Partition 1006 Microsoft-Windows-Partition/Diagnostic → usb (disque amovible branché)
+Les événements d'une même passe sont regroupés ; au plus 10 messages par heure.
+L'installateur active l'audit nécessaire (auditpol, par GUID de sous-catégorie).
+"""
+import collections
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import HOST, load_json, notify, state_dir, write_status  # noqa: E402
+from secwatch_win import as_list, guarded, ps_date, ps_json  # noqa: E402
+
+NAME = "events"
+D = state_dir(NAME)
+STATUS = os.path.join(D, "status.json")
+MAX_PER_HOUR = 10
+FIRST_LOOKBACK = 3600
+
+LABELS = {
+    "auth_fail": "échec de connexion",
+    "auth_lock": "compte verrouillé (trop d'échecs)",
+    "oom": "mémoire saturée",
+    "usb": "stockage USB branché",
+    "account": "compte ou groupe modifié",
+}
+CAT = {4625: ("auth_fail", "🔑", "🔴"), 4740: ("auth_lock", "🔒", "🔴"),
+       4720: ("account", "👤", "🔴"), 4722: ("account", "👤", "🔴"), 4724: ("account", "👤", "🔴"),
+       4725: ("account", "👤", "🟠"), 4726: ("account", "👤", "🔴"), 4728: ("account", "👤", "🔴"),
+       4732: ("account", "👤", "🔴"), 4738: ("account", "👤", "🟠"),
+       2004: ("oom", "🧠", "🟠"), 1006: ("usb", "💾", "🟠")}
+WHAT = {4625: "échec d'ouverture de session", 4740: "compte verrouillé", 4720: "compte créé",
+        4722: "compte activé", 4724: "mot de passe réinitialisé", 4725: "compte désactivé",
+        4726: "compte supprimé", 4728: "ajout à un groupe global", 4732: "ajout à un groupe local",
+        4738: "compte modifié", 2004: "mémoire virtuelle saturée", 1006: "disque branché"}
+LOGON_TYPES = {"2": "local", "3": "réseau", "7": "déverrouillage", "8": "réseau (clair)",
+               "10": "bureau à distance", "11": "local (cache)"}
+
+
+def query(since):
+    """Événements depuis since (epoch), en un seul appel PowerShell."""
+    script = (
+        "$since=[DateTimeOffset]::FromUnixTimeSeconds(%d).LocalDateTime; "
+        "$q=@(@{LogName='Security'; Id=4625,4740,4720,4722,4724,4725,4726,4728,4732,4738; StartTime=$since}, "
+        "@{LogName='System'; ProviderName='Microsoft-Windows-Resource-Exhaustion-Detector'; Id=2004; StartTime=$since}, "
+        "@{LogName='Microsoft-Windows-Partition/Diagnostic'; Id=1006; StartTime=$since}); "
+        "$q | ForEach-Object { Get-WinEvent -FilterHashtable $_ -MaxEvents 200 -ErrorAction SilentlyContinue } | "
+        "ForEach-Object { $x=[xml]$_.ToXml(); $d=@{}; "
+        "foreach($n in $x.Event.EventData.Data){ if($n.Name){ $d[$n.Name]=[string]$n.'#text' } }; "
+        "[pscustomobject]@{id=$_.Id; rec=$_.RecordId; log=$_.LogName; t=$_.TimeCreated; "
+        "user=$d['TargetUserName']; dom=$d['TargetDomainName']; by=$d['SubjectUserName']; ip=$d['IpAddress']; "
+        "lt=$d['LogonType']; grp=$d['TargetUserName']; member=$d['MemberName']; "
+        "model=$d['Model']; size=$d['Capacity']; removable=$d['IsRemovable']; proc=$d['ProcessName']} }"
+    ) % int(since)
+    return [e for e in as_list(ps_json(script, timeout=180)) if e]
+
+
+def describe(e):
+    eid = e.get("id")
+    w = WHAT.get(eid, str(eid))
+    if eid == 4625:
+        extra = []
+        if e.get("lt"):
+            extra.append(LOGON_TYPES.get(e["lt"], "type " + e["lt"]))
+        if e.get("ip") and e["ip"] not in ("-", "127.0.0.1", "::1"):
+            extra.append("depuis " + e["ip"])
+        return "%s pour « %s »%s" % (w, e.get("user") or "?", " (%s)" % ", ".join(extra) if extra else "")
+    if eid in (4728, 4732):
+        return "%s : %s → %s (par %s)" % (w, e.get("member") or "?", e.get("grp") or "?", e.get("by") or "?")
+    if eid in (4720, 4722, 4724, 4725, 4726, 4738, 4740):
+        return "%s : %s (par %s)" % (w, e.get("user") or "?", e.get("by") or "?")
+    if eid == 1006:
+        return "%s : %s" % (w, (e.get("model") or "périphérique").strip())
+    return w
+
+
+def main():
+    st = load_json(STATUS, {})
+    now = time.time()
+    since = st.get("since") or (now - FIRST_LOOKBACK)
+    seen = set(st.get("seen", []))
+    evs = sorted(query(since - 5), key=lambda e: ps_date(e.get("t")) or 0)
+
+    daily = st.get("daily", {})
+    recent = [r for r in st.get("recent", []) if r[0] > now - 86400]
+    events = collections.deque(st.get("events", []), maxlen=50)
+    sent = [t for t in st.get("sent", []) if t > now - 3600]
+    pending = []
+    for e in evs:
+        if e.get("id") == 1006 and str(e.get("removable", "")).lower() not in ("true", "1"):
+            continue
+        key = "%s|%s" % (e.get("log"), e.get("rec"))
+        if key in seen or e.get("id") not in CAT:
+            continue
+        seen.add(key)
+        ts = ps_date(e.get("t")) or now
+        cat, emo, sev = CAT[e["id"]]
+        msg = describe(e)
+        recent.append([ts, cat])
+        day = time.strftime("%Y-%m-%d", time.localtime(ts))
+        daily.setdefault(day, {})
+        daily[day][cat] = daily[day].get(cat, 0) + 1
+        events.append([int(ts), cat, sev, "event %d" % e["id"], msg[:200]])
+        pending.append((ts, cat, emo, sev, msg))
+
+    suppressed = st.get("suppressed", 0)
+    if pending:
+        if len(sent) >= MAX_PER_HOUR:
+            suppressed += len(pending)
+        else:
+            groups = collections.OrderedDict()
+            for ts, cat, emo, sev, msg in pending:
+                groups.setdefault(cat, []).append((ts, emo, sev, msg))
+            lines = ["👁️ secwatch/événements — %s" % HOST]
+            urgent = False
+            for cat, items in groups.items():
+                urgent |= any(i[2] == "🔴" for i in items)
+                lines.append("%s %s %s ×%d" % (items[0][2], items[0][1], LABELS[cat], len(items)))
+                for ts, _, _, msg in items[:4]:
+                    lines.append("   %s %s" % (time.strftime("%H:%M:%S", time.localtime(ts)), msg[:160]))
+            if suppressed:
+                lines.append("(+%d événement(s) non envoyés : limite de %d messages/h)" % (suppressed, MAX_PER_HOUR))
+            if notify("\n".join(lines), silent=not urgent):
+                sent.append(now)
+                suppressed = 0
+
+    for day in sorted(daily)[:-30]:
+        del daily[day]
+    c = collections.Counter(cat for _, cat in recent)
+    metrics = {"j_%s_24h" % k: c.get(k, 0) for k in LABELS}
+    # on garde les identifiants vus sur la dernière fenêtre seulement (chevauchement de 5 s)
+    keep = {"%s|%s" % (e.get("log"), e.get("rec")) for e in evs}
+    write_status(NAME, True, "veille active", metrics,
+                 {"since": int(now), "seen": sorted(seen & keep), "daily": daily, "recent": recent,
+                  "events": list(events), "sent": sent, "suppressed": suppressed})
+
+
+if __name__ == "__main__":
+    guarded(NAME, main)

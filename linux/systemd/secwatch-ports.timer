@@ -1,0 +1,9 @@
+[Unit]
+Description=secwatch : ports en écoute toutes les 10 min
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

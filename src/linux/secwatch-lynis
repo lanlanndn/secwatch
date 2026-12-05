@@ -1,0 +1,61 @@
+#!/usr/bin/python3 -I
+"""Audit de durcissement (Lynis), mensuel : indice + avertissements nouveaux."""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import HOST, load_json, log, notify, save_json, state_dir, write_status  # noqa: E402
+
+NAME = "lynis"
+D = state_dir(NAME)
+REPORT = "/var/log/lynis-report.dat"
+
+
+def main():
+    p = subprocess.run(["lynis", "audit", "system", "--cronjob", "--quiet"],
+                       capture_output=True, text=True, timeout=3600)
+    if not os.path.exists(REPORT):
+        log(p.stderr[-2000:])
+        write_status(NAME, False, "rapport absent (code %d)" % p.returncode, {})
+        sys.exit(1)
+
+    index, warnings, suggestions = None, [], []
+    with open(REPORT, errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("hardening_index="):
+                index = int(line.split("=", 1)[1] or 0)
+            elif line.startswith("warning[]="):
+                warnings.append(line.split("=", 1)[1])
+            elif line.startswith("suggestion[]="):
+                suggestions.append(line.split("=", 1)[1])
+
+    prev = load_json(os.path.join(D, "status.json"), {})
+    prev_index = (prev.get("metrics") or {}).get("lynis_index")
+    seen_path = os.path.join(D, "warnings.json")
+    seen = set(load_json(seen_path, []))
+    new = [w for w in warnings if w not in seen]
+    save_json(seen_path, sorted(set(warnings)))
+
+    write_status(NAME, True, "indice %s/100, %d avertissement(s), %d suggestion(s)"
+                 % (index, len(warnings), len(suggestions)),
+                 {"lynis_index": index or 0, "lynis_warnings": len(warnings),
+                  "lynis_suggestions": len(suggestions)})
+
+    trend = ""
+    if prev_index is not None and index is not None:
+        trend = " (%+d depuis le dernier audit)" % (index - prev_index)
+    lines = ["📋 secwatch/Lynis — %s" % HOST,
+             "Indice de durcissement : %s/100%s" % (index, trend),
+             "%d avertissement(s), %d suggestion(s)." % (len(warnings), len(suggestions))]
+    for w in new[:10]:
+        test, _, rest = w.partition("|")
+        lines.append("⚠️ %s : %s" % (test, rest.split("|")[0][:200]))
+    lines.append("")
+    lines.append("Rapport : sudo lynis show details <TEST-ID> ou /var/log/lynis.log")
+    notify("\n".join(lines), silent=not new)
+
+
+if __name__ == "__main__":
+    main()

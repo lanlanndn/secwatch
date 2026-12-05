@@ -1,0 +1,26 @@
+[Unit]
+Description=secwatch : veille du journal (auth, OOM, USB, comptes)
+After=systemd-journald.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/secwatch/secwatch-journal
+LoadCredential=ntfy.env:/etc/secwatch/ntfy.env
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+StateDirectory=secwatch-journal
+Restart=always
+RestartSec=30
+Nice=10
+MemoryMax=96M
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

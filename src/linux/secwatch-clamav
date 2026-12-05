@@ -1,0 +1,130 @@
+#!/usr/bin/python3 -I
+"""Antivirus ClamAV à la demande.
+
+secwatch-clamav          scan incrémental (fichiers nouveaux/modifiés depuis le dernier scan)
+secwatch-clamav --full   scan complet des dossiers surveillés
+
+Dossiers : ceux de secwatch.ini ([antivirus] folders, par défaut Downloads, Desktop,
+Documents) dans chaque dossier personnel, plus les supports amovibles montés.
+Pas de mise en quarantaine automatique : alerte ntfy, vous décidez.
+Aucun scan (donc aucun pic de RAM) quand rien n'a changé.
+"""
+import glob
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import (HOST, config, load_json, log, notify, save_json,  # noqa: E402
+                             state_dir, user_homes, write_status)
+
+NAME = "clamav"
+D = state_dir(NAME)
+CFG = config()
+FOLDERS = [f.strip() for f in CFG.get("antivirus", "folders").split(",") if f.strip()]
+TARGETS = [f if os.path.isabs(f) else os.path.join(h, f) for h in user_homes() for f in FOLDERS]
+TARGETS = list(dict.fromkeys(TARGETS))
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+MAX_SIZE = CFG.getint("antivirus", "max_size_mb") * 1024 * 1024
+SIG_MAX_AGE_DAYS = 3
+
+
+def signature_age_days():
+    files = glob.glob("/var/lib/clamav/daily.c[lv]d")
+    if not files:
+        return None
+    return (time.time() - max(os.path.getmtime(f) for f in files)) / 86400
+
+
+def collect(since):
+    roots = [t for t in TARGETS if os.path.isdir(t)] + sorted(glob.glob("/run/media/*/*") + glob.glob("/media/*/*"))
+    out = []
+    for root in roots:
+        for dp, dn, fn in os.walk(root, onerror=lambda e: None):
+            dn[:] = [d for d in dn if d not in SKIP_DIRS]
+            for n in fn:
+                p = os.path.join(dp, n)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if not os.path.isfile(p) or os.path.islink(p) or st.st_size > MAX_SIZE:
+                    continue
+                if max(st.st_mtime, st.st_ctime) >= since:
+                    out.append(p)
+    return out, roots
+
+
+def main():
+    full = "--full" in sys.argv
+    meta_path = os.path.join(D, "meta.json")
+    meta = load_json(meta_path, {})
+    since = 0 if (full or "last_scan" not in meta) else meta["last_scan"]
+    started = time.time()
+
+    age = signature_age_days()
+    if age is None:
+        write_status(NAME, False, "aucune base de signatures", {})
+        notify("⚠️ secwatch/ClamAV — %s\nAucune base de signatures (freshclam n'a jamais réussi)." % HOST)
+        sys.exit(1)
+
+    files, roots = collect(since)
+    infected = []
+    rc = 0
+    if files:
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".lst") as lst:
+            lst.write("\n".join(files) + "\n")
+        try:
+            p = subprocess.run(
+                ["clamscan", "--stdout", "--infected", "--no-summary",
+                 "--max-filesize=%dM" % (MAX_SIZE >> 20), "--max-scansize=1000M", "--file-list=" + lst.name],
+                capture_output=True, text=True, timeout=6 * 3600)
+        finally:
+            os.unlink(lst.name)
+        rc = p.returncode
+        for line in p.stdout.splitlines():
+            if line.endswith(" FOUND"):
+                path, _, sig = line[:-len(" FOUND")].rpartition(": ")
+                infected.append((path, sig))
+        if rc == 2 and not infected and ("database" in p.stderr.lower() or not p.stdout.strip()):
+            log(p.stderr[-2000:])
+            write_status(NAME, False, "échec du scan (code 2)", {})
+            notify("⚠️ secwatch/ClamAV — %s\nLe scan a échoué. Voir : journalctl -u secwatch-clamav" % HOST)
+            sys.exit(1)
+        if rc == 2:
+            log("clamscan: erreurs non bloquantes (fichiers illisibles ?) : " + p.stderr[-500:])
+
+    meta["last_scan"] = int(started)
+    if full:
+        meta["last_full"] = int(started)
+    save_json(meta_path, meta)
+
+    mode = "complet" if full else "incrémental"
+    write_status(NAME, True,
+                 "scan %s : %d fichier(s), %d menace(s), signatures de %.1f j" % (mode, len(files), len(infected), age),
+                 {"clamav_scanned": len(files), "clamav_infected": len(infected),
+                  "clamav_sig_age_days": round(age, 1)},
+                 {"infected": [[p_, s_] for p_, s_ in infected[:100]], "mode": mode,
+                  "last_full": meta.get("last_full"), "roots": roots})
+
+    if infected:
+        lines = ["🦠 secwatch/ClamAV — %s" % HOST,
+                 "%d fichier(s) suspect(s) (scan %s) :" % (len(infected), mode)]
+        lines += ["🔴 %s\n    → %s" % (path, sig) for path, sig in infected[:20]]
+        if len(infected) > 20:
+            lines.append("… +%d autres" % (len(infected) - 20))
+        lines.append("")
+        lines.append("Rien n'a été supprimé. Ne pas ouvrir ces fichiers ; supprimez-les si vous ne les connaissez pas.")
+        notify("\n".join(lines))
+    if age > SIG_MAX_AGE_DAYS:
+        notify("⚠️ secwatch/ClamAV — %s\nLes signatures ont %.0f jours : la mise à jour (freshclam) ne fonctionne plus."
+               % (HOST, age))
+    if full and not infected:
+        notify("🦠 secwatch/ClamAV — %s\nScan complet : %d fichier(s) analysé(s) dans %s, aucune menace."
+               % (HOST, len(files), ", ".join(os.path.basename(r) for r in roots)), silent=True)
+
+
+if __name__ == "__main__":
+    main()

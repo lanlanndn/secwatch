@@ -1,0 +1,6 @@
+# secwatch — exceptions rkhunter (faux positifs courants).
+# Ajoutez ici les vôtres après vérification, par exemple :
+#   ALLOWHIDDENFILE=/chemin/vers/.fichier
+#   ALLOW_SSH_ROOT_USER=unset      # si sshd n'est pas installé/activé
+# Marqueur créé par systemd sur toutes les distributions :
+ALLOWHIDDENFILE=/etc/.updated

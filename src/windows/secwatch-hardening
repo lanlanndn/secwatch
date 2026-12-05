@@ -1,0 +1,123 @@
+#!/usr/bin/python3 -I
+"""Audit de durcissement Windows, chaque lundi — équivalent de Lynis.
+
+Chaque test vaut des points ; l'indice /100 est la part des points obtenus parmi les
+tests applicables (un test « non disponible », par ex. BitLocker sur l'édition Famille,
+est exclu du calcul). Les tests importants ratés sont des « avertissements » (alerte
+s'ils sont nouveaux), les autres des « suggestions ».
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import HOST, load_json, notify, save_json, state_dir, write_status  # noqa: E402
+from secwatch_win import guarded, ps_json  # noqa: E402
+
+NAME = "hardening"
+D = state_dir(NAME)
+
+
+def reg(path, name, default=None):
+    import winreg
+    root, _, sub = path.partition("\\")
+    hive = {"HKLM": winreg.HKEY_LOCAL_MACHINE}[root]
+    try:
+        with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except OSError:
+        return default
+
+
+def facts():
+    """Un seul appel PowerShell pour tout ce qui n'est pas dans le registre."""
+    script = r"""
+$o=[ordered]@{}
+try { $m=Get-MpComputerStatus; $o.rtp=$m.RealTimeProtectionEnabled; $o.tamper=$m.IsTamperProtected } catch { $o.rtp=$null }
+try { $o.fw=@(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Count } catch { $o.fw=$null }
+try { $o.secureboot=Confirm-SecureBootUEFI } catch { $o.secureboot=$null }
+try { $b=Get-BitLockerVolume -MountPoint $env:SystemDrive; $o.bitlocker=[string]$b.ProtectionStatus } catch { $o.bitlocker=$null }
+try { $o.smb1=(Get-SmbServerConfiguration).EnableSMB1Protocol } catch { $o.smb1=$null }
+try { $o.guest=(Get-LocalUser | Where-Object { $_.SID -like '*-501' }).Enabled } catch { $o.guest=$null }
+try { $o.admins=@(Get-LocalGroupMember -SID 'S-1-5-32-544' | Where-Object { $_.ObjectClass -eq 'User' }).Count } catch { $o.admins=$null }
+try { $o.ps2=[string](Get-WindowsOptionalFeature -Online -FeatureName MicrosoftWindowsPowerShellV2Root).State } catch { $o.ps2=$null }
+[pscustomobject]$o
+"""
+    return ps_json(script, timeout=300)
+
+
+def tests():
+    f = facts()
+    pol = r"HKLM\SOFTWARE\Policies\Microsoft\Windows"
+    sysp = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+    lsa = r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa"
+    ts = r"HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server"
+    rdp = reg(ts, "fDenyTSConnections", 1)
+    nla = reg(ts + r"\WinStations\RDP-Tcp", "UserAuthentication", 1)
+    # (id, important ?, points, résultat True/False/None, message si raté)
+    return [
+        ("WIN-AV1", True, 15, f.get("rtp"), "Protection antivirus en temps réel désactivée"),
+        ("WIN-AV2", False, 5, f.get("tamper"), "Protection contre les falsifications (Defender) désactivée"),
+        ("WIN-FW1", True, 15, None if f.get("fw") is None else f.get("fw") == 0,
+         "Pare-feu Windows désactivé sur au moins un profil réseau"),
+        ("WIN-UAC1", True, 10, reg(sysp, "EnableLUA", 1) == 1, "Contrôle de compte d'utilisateur (UAC) désactivé"),
+        ("WIN-UAC2", False, 5, reg(sysp, "ConsentPromptBehaviorAdmin", 5) != 0,
+         "L'UAC élève les administrateurs sans demander de confirmation"),
+        ("WIN-UPD1", True, 10, reg(pol + r"\WindowsUpdate\AU", "NoAutoUpdate", 0) != 1,
+         "Mises à jour automatiques désactivées par stratégie"),
+        ("WIN-BOOT1", False, 8, f.get("secureboot"), "Démarrage sécurisé (Secure Boot) désactivé"),
+        ("WIN-DISK1", False, 8, None if f.get("bitlocker") is None else f.get("bitlocker") in ("On", "1"),
+         "Disque système non chiffré (BitLocker) : données lisibles en cas de vol"),
+        ("WIN-SMB1", True, 8, None if f.get("smb1") is None else not f.get("smb1"),
+         "SMBv1 activé (protocole obsolète, vecteur de WannaCry)"),
+        ("WIN-RDP1", False, 5, rdp == 1 or nla == 1,
+         "Bureau à distance activé sans authentification au niveau du réseau (NLA)"),
+        ("WIN-ACC1", True, 5, None if f.get("guest") is None else not f.get("guest"), "Compte Invité activé"),
+        ("WIN-ACC2", False, 3, None if f.get("admins") is None else f.get("admins") <= 2,
+         "Plus de deux comptes administrateurs locaux"),
+        ("WIN-LSA1", False, 5, reg(lsa, "RunAsPPL", 0) in (1, 2),
+         "Protection LSA (RunAsPPL) désactivée : mots de passe en mémoire plus faciles à voler"),
+        ("WIN-AR1", False, 3, reg(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+                                  "NoDriveTypeAutoRun", 0) == 255,
+         "Exécution automatique (AutoRun) non désactivée pour tous les lecteurs"),
+        ("WIN-PS2", False, 3, None if f.get("ps2") is None else f.get("ps2") != "Enabled",
+         "PowerShell 2.0 installé (contourne la journalisation des scripts)"),
+        ("WIN-NTLM1", False, 3, reg(lsa, "LmCompatibilityLevel", 3) >= 3,
+         "Authentification LM/NTLMv1 autorisée"),
+    ]
+
+
+def main():
+    res = tests()
+    total = sum(p for _, _, p, ok, _ in res if ok is not None)
+    got = sum(p for _, _, p, ok, _ in res if ok)
+    index = round(100 * got / total) if total else 0
+    warnings = ["%s|%s" % (i, m) for i, imp, _, ok, m in res if ok is False and imp]
+    suggestions = ["%s|%s" % (i, m) for i, imp, _, ok, m in res if ok is False and not imp]
+
+    prev = load_json(os.path.join(D, "status.json"), {})
+    prev_index = (prev.get("metrics") or {}).get("lynis_index")
+    seen_path = os.path.join(D, "warnings.json")
+    seen = set(load_json(seen_path, []))
+    new = [w for w in warnings if w not in seen]
+    save_json(seen_path, sorted(set(warnings)))
+
+    write_status(NAME, True, "indice %d/100, %d avertissement(s), %d suggestion(s)"
+                 % (index, len(warnings), len(suggestions)),
+                 {"lynis_index": index, "lynis_warnings": len(warnings), "lynis_suggestions": len(suggestions)},
+                 {"warnings": [w.split("|", 1) for w in warnings],
+                  "suggestions": [s.split("|", 1) for s in suggestions],
+                  "unavailable": [i for i, _, _, ok, _ in res if ok is None]})
+
+    if new or prev_index is None:
+        trend = "" if prev_index is None else " (%+d depuis le dernier audit)" % (index - prev_index)
+        lines = ["📋 secwatch/durcissement — %s" % HOST,
+                 "Indice de durcissement : %d/100%s" % (index, trend),
+                 "%d avertissement(s), %d suggestion(s)." % (len(warnings), len(suggestions))]
+        lines += ["⚠️ %s : %s" % tuple(w.split("|", 1)) for w in new[:10]]
+        lines.append("")
+        lines.append("Détail : tableau de bord secwatch › Détails des contrôles.")
+        notify("\n".join(lines), silent=not new)
+
+
+if __name__ == "__main__":
+    guarded(NAME, main)

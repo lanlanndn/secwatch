@@ -1,0 +1,177 @@
+#!/usr/bin/python3 -I
+"""Veille du journal systemd en continu.
+
+Événements suivis : échecs d'authentification, verrouillage faillock,
+mémoire saturée (OOM), clé/disque USB branché, comptes/groupes modifiés.
+Les événements sont regroupés (fenêtre de 60 s) et limités à 10 messages/heure.
+Les compteurs sur 24 h sont envoyés à Netdata chaque minute.
+"""
+import collections
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import HOST, gauge, load_json, log, notify, save_json, state_dir  # noqa: E402
+
+NAME = "journal"
+D = state_dir(NAME)
+STATUS = os.path.join(D, "status.json")
+WINDOW = 60          # s : regroupement des événements
+MAX_PER_HOUR = 10
+
+RULES = [
+    # (catégorie, emoji, sévérité, identifiant(s) syslog ou None, motif)
+    ("auth_fail", "🔑", "🔴", None, re.compile(r"pam_unix\(([^:]+):auth\): authentication failure.*?(?:user=(\S+))?$")),
+    ("auth_fail", "🔑", "🔴", ("sshd",), re.compile(r"(Failed password|Invalid user) .*")),
+    ("auth_lock", "🔒", "🔴", None, re.compile(r"pam_faillock\(([^:]+):auth\): Consecutive login failures for user (\S+)")),
+    ("oom", "🧠", "🟠", ("kernel",), re.compile(r"Out of memory: Killed process \d+ \(([^)]+)\)")),
+    ("oom", "🧠", "🟠", ("systemd-oomd",), re.compile(r"Killed (\S+) due to memory pressure")),
+    ("usb", "💾", "🟠", ("kernel",), re.compile(r"\[(sd\w+)\] Attached SCSI removable disk")),
+    ("account", "👤", "🔴", ("useradd", "groupadd", "userdel", "groupdel", "usermod", "gpasswd", "chpasswd", "passwd", "chage"),
+     re.compile(r"(new user|new group|delete user|delete group|add '.*' to (shadow )?group|added by .* to group|"
+                r"removed by .* from group|password changed|changed user|change user|lock user|unlock user).*", re.I)),
+    ("account", "👤", "🔴", None, re.compile(r"pam_unix\(passwd:chauthtok\): password changed for (\S+)")),
+]
+LABELS = {
+    "auth_fail": "échec d'authentification",
+    "auth_lock": "compte verrouillé (trop d'échecs)",
+    "oom": "mémoire saturée, processus tué",
+    "usb": "stockage USB branché",
+    "account": "compte ou groupe modifié",
+}
+
+
+def text(v):
+    if isinstance(v, list):
+        try:
+            return bytes(v).decode("utf-8", "replace")
+        except (TypeError, ValueError):
+            return ""
+    return v or ""
+
+
+def classify(entry):
+    msg = text(entry.get("MESSAGE"))
+    ident = text(entry.get("SYSLOG_IDENTIFIER")) or text(entry.get("_COMM"))
+    for cat, emo, sev, idents, rx in RULES:
+        if idents and ident not in idents:
+            continue
+        if rx.search(msg):
+            return cat, emo, sev, ident, msg
+    return None
+
+
+class State:
+    def __init__(self):
+        st = load_json(STATUS, {})
+        self.daily = st.get("daily", {})                      # "AAAA-MM-JJ" -> {cat: n}
+        self.recent = collections.deque()                      # (ts, cat) sur 24 h
+        cutoff = time.time() - 86400
+        for ts, cat in st.get("recent", []):
+            if ts > cutoff:
+                self.recent.append((ts, cat))
+        self.events = collections.deque(st.get("events", []), maxlen=50)  # derniers événements
+        self.sent = collections.deque()                        # horodatages des envois
+        self.pending = []
+        self.suppressed = collections.Counter()
+
+    def add(self, ev):
+        now = time.time()
+        cat = ev[0]
+        self.recent.append((now, cat))
+        day = time.strftime("%Y-%m-%d")
+        self.daily.setdefault(day, {})
+        self.daily[day][cat] = self.daily[day].get(cat, 0) + 1
+        self.pending.append((now,) + ev)
+        self.events.append([int(now), cat, ev[2], ev[3], ev[4][:200]])
+
+    def counts24(self):
+        cutoff = time.time() - 86400
+        while self.recent and self.recent[0][0] < cutoff:
+            self.recent.popleft()
+        c = collections.Counter(cat for _, cat in self.recent)
+        return {"j_%s_24h" % k: c.get(k, 0) for k in LABELS}
+
+    def save(self):
+        for day in sorted(self.daily)[:-30]:
+            del self.daily[day]
+        save_json(STATUS, {"name": NAME, "last_run": int(time.time()), "ok": True,
+                           "summary": "veille active", "metrics": self.counts24(),
+                           "daily": self.daily, "recent": list(self.recent),
+                           "events": list(self.events)})
+
+    def flush(self):
+        if not self.pending:
+            return
+        now = time.time()
+        while self.sent and self.sent[0] < now - 3600:
+            self.sent.popleft()
+        if len(self.sent) >= MAX_PER_HOUR:
+            for ev in self.pending:
+                self.suppressed[ev[1]] += 1
+            self.pending = []
+            return
+        groups = collections.OrderedDict()
+        for ts, cat, emo, sev, ident, msg in self.pending:
+            groups.setdefault(cat, []).append((ts, emo, sev, ident, msg))
+        lines = ["👁️ secwatch/journal — %s" % HOST]
+        urgent = False
+        for cat, evs in groups.items():
+            emo, sev = evs[0][1], evs[0][2]
+            urgent |= sev == "🔴"
+            lines.append("%s %s %s ×%d" % (sev, emo, LABELS[cat], len(evs)))
+            for ts, _, _, ident, msg in evs[:4]:
+                lines.append("   %s %s: %s" % (time.strftime("%H:%M:%S", time.localtime(ts)), ident, msg[:160]))
+        if self.suppressed:
+            lines.append("(+%s événement(s) non envoyés : limite de %d messages/h)"
+                         % (sum(self.suppressed.values()), MAX_PER_HOUR))
+        if notify("\n".join(lines), silent=not urgent):
+            self.sent.append(now)
+            self.suppressed.clear()
+        self.pending = []
+
+
+def main():
+    st = State()
+    proc = subprocess.Popen(
+        ["journalctl", "-f", "-n", "0", "-o", "json",
+         "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_COMM"],
+        stdout=subprocess.PIPE, bufsize=0)
+    fd = proc.stdout.fileno()
+    last_metrics = time.time()
+    buf = b""
+    while True:
+        if proc.poll() is not None:
+            log("journalctl s'est arrêté (code %s)" % proc.returncode)
+            sys.exit(1)
+        ready, _, _ = select.select([fd], [], [], 1.0)
+        if ready:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                continue
+            buf += chunk
+            *lines, buf = buf.split(b"\n")
+            for line in lines:
+                try:
+                    ev = classify(json.loads(line))
+                except ValueError:
+                    continue
+                if ev:
+                    st.add(ev)
+        now = time.time()
+        if st.pending and now - st.pending[0][0] >= WINDOW:
+            st.flush()
+            st.save()
+        if now - last_metrics >= 60:
+            gauge(st.counts24())
+            st.save()
+            last_metrics = now
+
+
+if __name__ == "__main__":
+    main()

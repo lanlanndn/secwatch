@@ -1,0 +1,17 @@
+[Unit]
+Description=secwatch : ports en écoute sur le réseau
+OnFailure=secwatch-failure@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/secwatch/secwatch-ports
+LoadCredential=ntfy.env:/etc/secwatch/ntfy.env
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/secwatch
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

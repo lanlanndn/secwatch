@@ -1,0 +1,16 @@
+# Jamais dans le dépôt : secrets et données de la machine
+ntfy.env
+*.env
+secwatch.ini
+state/
+reports/
+*.db.gz
+alerts.jsonl
+status.json
+# Python
+__pycache__/
+*.pyc
+tests/.state/
+# Divers
+.impeccable/
+*.log

@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -I
+"""Antivirus (Microsoft Defender) — équivalent Windows du contrôle ClamAV.
+
+secwatch-defender          scan rapide + bilan de l'antivirus
+secwatch-defender --full   scan complet
+
+Alerte si : protection en temps réel coupée, signatures de plus de 3 jours,
+nouvelle menace détectée (depuis le dernier passage). Si un autre antivirus est
+enregistré auprès du Centre de sécurité, Defender est passif : on le signale sans alerter.
+Rien n'est supprimé par secwatch : Defender applique sa propre politique (quarantaine).
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import HOST, load_json, notify, save_json, state_dir, write_status  # noqa: E402
+from secwatch_win import as_list, guarded, ps, ps_date, ps_json  # noqa: E402
+
+NAME = "defender"
+D = state_dir(NAME)
+SIG_MAX_AGE_DAYS = 3
+
+
+def third_party_av():
+    """Antivirus tiers déclarés au Centre de sécurité (absent sur Windows Server)."""
+    try:
+        rows = as_list(ps_json("Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct "
+                               "| Select-Object displayName"))
+    except Exception:
+        return []
+    return [r.get("displayName") for r in rows
+            if r and r.get("displayName") and "defender" not in r.get("displayName", "").lower()]
+
+
+def main():
+    full = "--full" in sys.argv
+    meta_path = os.path.join(D, "meta.json")
+    meta = load_json(meta_path, {})
+    started = time.time()
+
+    st = ps_json("Get-MpComputerStatus | Select-Object AMRunningMode, AntivirusEnabled, "
+                 "RealTimeProtectionEnabled, AntivirusSignatureLastUpdated, AntivirusSignatureAge, "
+                 "QuickScanEndTime, FullScanEndTime")
+    others = third_party_av()
+    passive = str(st.get("AMRunningMode", "")).lower() in ("passive mode", "sxs passive mode", "edr block mode") \
+        or (others and not st.get("AntivirusEnabled"))
+
+    if passive:
+        write_status(NAME, True, "Defender passif : protection assurée par %s" % (", ".join(others) or "un autre antivirus"),
+                     {"av_infected": 0}, {"mode": "passif", "infected": [], "provider": others})
+        return
+
+    if not full:
+        try:  # mise à jour des signatures avant le scan (silencieux si hors ligne)
+            ps("Update-MpSignature -ErrorAction SilentlyContinue", timeout=900)
+        except Exception:
+            pass
+    ps("Start-MpScan -ScanType %s" % ("FullScan" if full else "QuickScan"), timeout=8 * 3600)
+
+    st = ps_json("Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusSignatureLastUpdated, "
+                 "AntivirusSignatureAge, AntivirusEnabled")
+    sig_ts = ps_date(st.get("AntivirusSignatureLastUpdated"))
+    age = (time.time() - sig_ts) / 86400 if sig_ts else float(st.get("AntivirusSignatureAge") or 0)
+
+    # Détections : on ne signale que celles postérieures au dernier passage.
+    dets = as_list(ps_json(
+        "$t=@{}; Get-MpThreat -ErrorAction SilentlyContinue | ForEach-Object { $t[[string]$_.ThreatID]=$_.ThreatName }; "
+        "Get-MpThreatDetection -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ "
+        "id=[string]$_.DetectionID; when=$_.InitialDetectionTime; threat=$t[[string]$_.ThreatID]; "
+        "files=@($_.Resources); action=[int]$_.ThreatStatusID } }"))
+    seen = set(load_json(os.path.join(D, "seen.json"), []))
+    new = [d for d in dets if d and d.get("id") not in seen]
+    save_json(os.path.join(D, "seen.json"), sorted({d.get("id") for d in dets if d}))
+    infected = []
+    for d in new:
+        for f in as_list(d.get("files")) or ["?"]:
+            infected.append([str(f).replace("file:_", ""), d.get("threat") or "menace inconnue"])
+
+    meta["last_scan"] = int(started)
+    if full:
+        meta["last_full"] = int(started)
+    save_json(meta_path, meta)
+
+    mode = "complet" if full else "rapide"
+    rtp = bool(st.get("RealTimeProtectionEnabled"))
+    write_status(NAME, rtp,
+                 "scan %s : %d menace(s), temps réel %s, signatures de %.1f j"
+                 % (mode, len(infected), "actif" if rtp else "COUPÉ", age),
+                 {"av_infected": len(infected), "av_sig_age_days": round(age, 1), "av_realtime": int(rtp)},
+                 {"infected": infected[:100], "mode": mode, "last_full": meta.get("last_full"),
+                  "history_detections": len(dets)})
+
+    if infected:
+        lines = ["🦠 secwatch/Defender — %s" % HOST, "%d menace(s) détectée(s) :" % len(infected)]
+        lines += ["🔴 %s\n    → %s" % (p, s) for p, s in infected[:20]]
+        if len(infected) > 20:
+            lines.append("… +%d autres" % (len(infected) - 20))
+        lines.append("")
+        lines.append("Defender a appliqué sa politique (en général : quarantaine). "
+                     "Détail : Sécurité Windows › Historique de protection.")
+        notify("\n".join(lines))
+    if not rtp:
+        notify("🔴 secwatch/Defender — %s\nLa protection en temps réel est DÉSACTIVÉE.\n"
+               "Si ce n'est pas vous, un logiciel malveillant a pu la couper : réactivez-la dans Sécurité Windows."
+               % HOST)
+    if age > SIG_MAX_AGE_DAYS:
+        notify("⚠️ secwatch/Defender — %s\nLes signatures ont %.0f jours : Windows Update ne les met plus à jour."
+               % (HOST, age))
+    if full and not infected:
+        notify("🦠 secwatch/Defender — %s\nScan complet terminé, aucune menace." % HOST, silent=True)
+
+
+if __name__ == "__main__":
+    guarded(NAME, main)

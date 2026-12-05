@@ -1,0 +1,306 @@
+#!/usr/bin/python3 -I
+"""Intégrité et persistance (Windows) — équivalent de AIDE, chaque nuit.
+
+Compare à la base de la veille :
+  - fichiers : fichier hosts, pilotes (System32\\drivers), tâches planifiées,
+    dossiers « Démarrage » (machine et utilisateurs), scripts de stratégie de groupe ;
+  - registre : clés Run/RunOnce (machine et utilisateurs), Winlogon (Shell, Userinit),
+    débogueurs IFEO, AppInit_DLLs, chemins des services.
+Classement de chaque changement :
+  - expliqué : fichier (ou cible d'une entrée de registre) signé par Microsoft,
+               ou tâche planifiée « \\Microsoft\\… » après une mise à jour Windows ;
+  - alerte   : 🔴 persistance / démarrage / pilote, 🟠 autre.
+La base est ensuite remplacée (une alerte n'est envoyée qu'une fois).
+"""
+import glob
+import gzip
+import hashlib
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import (HOST, REPORTS, fmt_time, load_json, notify,  # noqa: E402
+                             save_json, state_dir, user_homes, write_status)
+
+NAME = "integrity"
+D = state_dir(NAME)
+DB = os.path.join(D, "baseline.json.gz")
+WIN = os.environ.get("SystemRoot", r"C:\Windows")
+PD = os.environ.get("ProgramData", r"C:\ProgramData")
+STARTUP_REL = r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+
+FILE_ROOTS = [  # (chemin, récursif, sévérité)
+    (os.path.join(WIN, r"System32\drivers\etc\hosts"), False, "🔴"),
+    (os.path.join(WIN, r"System32\drivers"), False, "🔴"),
+    (os.path.join(WIN, r"System32\Tasks"), True, "🔴"),
+    (os.path.join(PD, r"Microsoft\Windows\Start Menu\Programs\StartUp"), True, "🔴"),
+    (os.path.join(WIN, r"System32\GroupPolicy\Machine\Scripts"), True, "🔴"),
+    (os.path.join(WIN, r"System32\GroupPolicy\User\Scripts"), True, "🔴"),
+]
+
+REG_KEYS = [  # (racine, sous-clé, valeurs à lire ou None = toutes)
+    ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", None),
+    ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", None),
+    ("HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", None),
+    ("HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce", None),
+    ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", ("Shell", "Userinit", "Taskman")),
+    ("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows", ("AppInit_DLLs", "LoadAppInit_DLLs")),
+    ("HKLM", r"SYSTEM\CurrentControlSet\Control\Session Manager", ("BootExecute",)),
+    ("HKLM", r"SYSTEM\CurrentControlSet\Control\Lsa", ("Authentication Packages", "Security Packages",
+                                                       "Notification Packages")),
+]
+EXE_EXT = (".exe", ".dll", ".sys", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".lnk", ".scr")
+
+
+# ------------------------------------------------------------- collecte ---
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def collect_files():
+    roots = list(FILE_ROOTS)
+    for home in user_homes():
+        roots.append((os.path.join(home, STARTUP_REL), True, "🔴"))
+    out = {}
+    for root, recursive, _ in roots:
+        if os.path.isfile(root):
+            paths = [root]
+        elif os.path.isdir(root):
+            if recursive:
+                paths = [os.path.join(dp, n) for dp, _, fn in os.walk(root, onerror=lambda e: None) for n in fn]
+            else:
+                paths = [p for p in glob.glob(os.path.join(root, "*")) if os.path.isfile(p)]
+        else:
+            continue
+        for p in paths:
+            try:
+                st = os.stat(p)
+                out["file:" + p] = "%s|%d" % (sha256(p), st.st_size)
+            except OSError:
+                continue
+    return out
+
+
+def reg_values(root, sub, names):
+    import winreg
+    hive = {"HKLM": winreg.HKEY_LOCAL_MACHINE, "HKU": winreg.HKEY_USERS}[root]
+    vals = {}
+    try:
+        k = winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
+    except OSError:
+        return vals
+    with k:
+        i = 0
+        while True:
+            try:
+                n, v, _ = winreg.EnumValue(k, i)
+            except OSError:
+                break
+            i += 1
+            if names is None or n in names:
+                vals[n] = v if isinstance(v, str) else json.dumps(v, default=str)
+    return vals
+
+
+def subkeys(root, sub):
+    import winreg
+    hive = {"HKLM": winreg.HKEY_LOCAL_MACHINE, "HKU": winreg.HKEY_USERS}[root]
+    try:
+        k = winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
+    except OSError:
+        return []
+    out = []
+    with k:
+        i = 0
+        while True:
+            try:
+                out.append(winreg.EnumKey(k, i))
+            except OSError:
+                break
+            i += 1
+    return out
+
+
+def collect_registry():
+    out = {}
+    keys = list(REG_KEYS)
+    for sid in subkeys("HKU", ""):  # profils chargés (utilisateurs connectés)
+        if sid.endswith("_Classes"):
+            continue
+        for rk in (r"Software\Microsoft\Windows\CurrentVersion\Run",
+                   r"Software\Microsoft\Windows\CurrentVersion\RunOnce"):
+            keys.append(("HKU", sid + "\\" + rk, None))
+    for root, sub, names in keys:
+        for n, v in reg_values(root, sub, names).items():
+            out["reg:%s\\%s\\%s" % (root, sub, n)] = v
+    ifeo = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+    for exe in subkeys("HKLM", ifeo):
+        for n, v in reg_values("HKLM", ifeo + "\\" + exe, ("Debugger", "GlobalFlag")).items():
+            out["reg:HKLM\\%s\\%s\\%s" % (ifeo, exe, n)] = v
+    svc = r"SYSTEM\CurrentControlSet\Services"
+    for name in subkeys("HKLM", svc):
+        for n, v in reg_values("HKLM", svc + "\\" + name, ("ImagePath", "ServiceDll")).items():
+            out["reg:HKLM\\%s\\%s\\%s" % (svc, name, n)] = v
+        for n, v in reg_values("HKLM", svc + "\\" + name + "\\Parameters", ("ServiceDll",)).items():
+            out["reg:HKLM\\%s\\%s\\Parameters\\%s" % (svc, name, n)] = v
+    return out
+
+
+# ---------------------------------------------------------- classement ---
+
+def microsoft_signed(paths):
+    """{chemin: True} pour les fichiers dont la signature Authenticode est valide et Microsoft."""
+    paths = [p for p in paths if p.lower().endswith(EXE_EXT) and os.path.isfile(p)]
+    if not paths:
+        return {}
+    from secwatch_win import as_list, ps_json
+    lst = os.path.join(D, "sigcheck.lst")
+    with open(lst, "w", encoding="utf-8") as f:
+        f.write("\n".join(paths))
+    try:
+        rows = as_list(ps_json(
+            "Get-Content -LiteralPath '%s' -Encoding UTF8 | ForEach-Object { $s = Get-AuthenticodeSignature -LiteralPath $_; "
+            "[pscustomobject]@{p=$_; ok=([string]$s.Status -eq 'Valid'); "
+            "ms=($s.SignerCertificate.Subject -match 'O=Microsoft Corporation')} }" % lst.replace("'", "''"),
+            timeout=1800))
+    finally:
+        os.remove(lst)
+    return {r["p"]: bool(r.get("ok") and r.get("ms")) for r in rows if r}
+
+
+def image_from_cmd(cmd):
+    """Exécutable visé par une ligne de commande de registre (ImagePath, Run…)."""
+    c = os.path.expandvars(cmd.strip())
+    if c.startswith('"'):
+        exe = c[1:].split('"', 1)[0]
+    else:
+        low = c.lower()
+        cut = min([i + 4 for ext in (".exe", ".dll", ".sys") for i in [low.find(ext)] if i >= 0] or [len(c)])
+        exe = c[:cut]
+    if exe.startswith("\\SystemRoot\\"):
+        exe = os.path.join(WIN, exe[12:])
+    elif exe.startswith("\\??\\"):
+        exe = exe[4:]
+    elif exe.lower().startswith("system32\\"):
+        exe = os.path.join(WIN, exe)
+    return exe
+
+
+def windows_updated_since(ts):
+    """Vrai si Windows Update a installé quelque chose depuis ts (événement 19)."""
+    from secwatch_win import as_list, ps_json
+    try:
+        rows = as_list(ps_json(
+            "Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WindowsUpdateClient'; "
+            "Id=19; StartTime=[DateTimeOffset]::FromUnixTimeSeconds(%d).LocalDateTime} -MaxEvents 1 "
+            "-ErrorAction SilentlyContinue | Select-Object Id" % int(ts)))
+    except Exception:
+        return False
+    return bool(rows)
+
+
+def severity(key):
+    k = key.lower()
+    if k.startswith("reg:"):
+        return "🔴"
+    if "\\drivers\\" in k or "\\tasks\\" in k or "\\startup\\" in k or "\\scripts\\" in k:
+        return "🔴"
+    return "🟠"
+
+
+def label(key):
+    kind, _, rest = key.partition(":")
+    return rest if kind == "file" else "[registre] " + rest
+
+
+def main():
+    started = int(time.time())
+    cur = collect_files()
+    cur.update(collect_registry())
+    meta_path = os.path.join(D, "meta.json")
+    meta = load_json(meta_path, {})
+
+    if not os.path.exists(DB):
+        with gzip.open(DB, "wt", encoding="utf-8") as f:
+            json.dump(cur, f)
+        meta["baseline"] = started
+        save_json(meta_path, meta)
+        write_status(NAME, True, "base initiale créée (%d entrées)" % len(cur),
+                     {"aide_critical": 0, "aide_unexplained": 0, "aide_explained": 0}, {"history": []})
+        notify("🛡️ secwatch/intégrité — %s\nBase initiale créée (%d entrées). Les scans quotidiens "
+               "comparent désormais à cette base." % (HOST, len(cur)), silent=True)
+        return
+
+    with gzip.open(DB, "rt", encoding="utf-8") as f:
+        old = json.load(f)
+    baseline = meta.get("baseline", 0)
+    added = [k for k in cur if k not in old]
+    removed = [k for k in old if k not in cur]
+    changed = [k for k in cur if k in old and cur[k] != old[k]]
+
+    def target(k):
+        return k[5:] if k.startswith("file:") else image_from_cmd(cur[k])
+
+    signed = microsoft_signed([target(k) for k in added + changed])
+    wu = None
+    tasks_ms = os.path.join(WIN, "System32", "Tasks", "Microsoft").lower() + os.sep
+    alerts, explained = [], 0
+    for kind, keys in (("ajouté", added), ("modifié", changed), ("supprimé", removed)):
+        for k in keys:
+            if kind != "supprimé" and signed.get(target(k)):
+                explained += 1
+                continue
+            if k.lower().startswith("file:" + tasks_ms):
+                if wu is None:
+                    wu = windows_updated_since(baseline)
+                if wu:
+                    explained += 1
+                    continue
+            if k.startswith("reg:"):
+                why = "valeur : %s" % (cur.get(k) if kind != "supprimé" else old.get(k, ""))[:160]
+            else:
+                why = "non signé Microsoft" if kind != "supprimé" else ""
+            alerts.append((severity(k), kind, label(k), why))
+
+    with gzip.open(DB, "wt", encoding="utf-8") as f:
+        json.dump(cur, f)
+    meta["baseline"] = started
+    save_json(meta_path, meta)
+
+    os.makedirs(REPORTS, exist_ok=True)
+    day = time.strftime("%Y-%m-%d")
+    save_json(os.path.join(REPORTS, "integrity-%s.json" % day),
+              {"baseline": baseline, "scan": started, "alerts": alerts, "explained": explained})
+    for f in sorted(glob.glob(os.path.join(REPORTS, "integrity-*.json")))[:-60]:
+        os.remove(f)
+
+    crit = sum(1 for a in alerts if a[0] == "🔴")
+    prev = load_json(os.path.join(D, "status.json"), {})
+    history = (prev.get("history") or [])[-29:] + [[started, len(alerts), crit]]
+    write_status(NAME, True, "%d inexpliqué(s) dont %d sensible(s), %d expliqué(s)" % (len(alerts), crit, explained),
+                 {"aide_critical": crit, "aide_unexplained": len(alerts), "aide_explained": explained},
+                 {"history": history, "report": {"scan": started, "baseline": baseline,
+                                                 "alerts": alerts[:200], "explained": explained}})
+    if alerts:
+        alerts.sort(key=lambda a: (a[0] != "🔴", a[2]))
+        lines = ["🛡️ secwatch/intégrité — %s" % HOST,
+                 "%d changement(s) non expliqué(s) depuis le %s :" % (len(alerts), fmt_time(baseline))]
+        for sev, kind, what, why in alerts[:25]:
+            lines.append("%s %s %s%s" % (sev, kind, what, " (%s)" % why if why else ""))
+        if len(alerts) > 25:
+            lines.append("… +%d autres" % (len(alerts) - 25))
+        lines.append("")
+        lines.append("Si c'est vous (logiciel installé, réglage modifié), rien à faire : la base est à jour.")
+        notify("\n".join(lines), silent=(crit == 0))
+
+
+if __name__ == "__main__":
+    from secwatch_win import guarded
+    guarded(NAME, main)

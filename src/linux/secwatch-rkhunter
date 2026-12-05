@@ -1,0 +1,62 @@
+#!/usr/bin/python3 -I
+"""Recherche de rootkits (rkhunter), hebdomadaire.
+
+Les tests « properties » (empreintes de fichiers, doublon d'AIDE et source de
+faux positifs à chaque mise à jour) et « apps » (versions d'applications) sont
+désactivés. Seuls les avertissements nouveaux par rapport au scan précédent
+déclenchent une alerte.
+"""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import HOST, load_json, log, notify, save_json, state_dir, write_status  # noqa: E402
+
+NAME = "rkhunter"
+D = state_dir(NAME)
+
+
+def main():
+    p = subprocess.run(
+        ["rkhunter", "--check", "--sk", "--nocolors", "--rwo", "--disable", "properties,apps"],
+        capture_output=True, text=True, timeout=3600)
+    if p.returncode not in (0, 1):
+        log(p.stderr[-2000:])
+        write_status(NAME, False, "échec (code %d)" % p.returncode, {})
+        notify("⚠️ secwatch/rkhunter — %s\nLe scan a échoué (code %d). Voir : journalctl -u secwatch-rkhunter"
+               % (HOST, p.returncode))
+        sys.exit(1)
+
+    warnings, cur = [], None
+    for line in p.stdout.splitlines():
+        if line.startswith("Warning:"):
+            cur = line[len("Warning:"):].strip()
+            warnings.append(cur)
+        elif cur is not None and line.startswith(" ") and line.strip():
+            warnings[-1] += " " + line.strip()
+        else:
+            cur = None
+
+    prev_path = os.path.join(D, "warnings.json")
+    first = not os.path.exists(prev_path)
+    prev = set(load_json(prev_path, []))
+    new = [w for w in warnings if w not in prev]
+    save_json(prev_path, sorted(set(warnings)))
+    write_status(NAME, True, "%d avertissement(s), %d nouveau(x)" % (len(warnings), len(new)),
+                 {"rkhunter_warnings": len(warnings), "rkhunter_new": len(new)})
+
+    if new:
+        head = ("premier scan, avertissements de référence" if first
+                else "%d nouvel(aux) avertissement(s)" % len(new))
+        lines = ["🔎 secwatch/rkhunter — %s" % HOST, head + " :"]
+        lines += ["• " + w[:300] for w in new[:15]]
+        if len(new) > 15:
+            lines.append("… +%d autres" % (len(new) - 15))
+        lines.append("")
+        lines.append("Journal complet : /var/log/rkhunter.log")
+        notify("\n".join(lines), silent=first)
+
+
+if __name__ == "__main__":
+    main()

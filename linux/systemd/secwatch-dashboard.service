@@ -1,0 +1,36 @@
+[Unit]
+Description=secwatch : tableau de bord local (http://127.0.0.1:19990)
+After=network.target netdata.service
+
+[Service]
+ExecStart=/usr/local/lib/secwatch/secwatch-dashboard
+Restart=on-failure
+RestartSec=10
+Nice=10
+MemoryMax=80M
+# root sans privilèges : lecture des états secwatch uniquement
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

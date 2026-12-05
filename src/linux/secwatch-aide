@@ -1,0 +1,513 @@
+#!/usr/bin/python3 -I
+"""Scan d'intégrité quotidien (AIDE) avec tri des changements.
+
+Chaque changement détecté par AIDE est classé :
+  - expliqué  : identique à l'empreinte du paquet (pacman mtree, dpkg md5sums,
+                rpm -V), ou fichier régénéré par une mise à jour, ou par un
+                service déclaré dans secwatch.ini ([integrity] explained_by_unit) ;
+  - info      : compté dans Netdata, sans alerte (caches python…) ;
+  - alerte    : inexpliqué → notification ntfy (🔴 zone sensible, 🟠 autre).
+La base est ensuite remplacée par la nouvelle (une alerte n'est envoyée qu'une fois).
+"""
+import glob
+import gzip
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import (HOST, REPORTS, config, fmt_time, load_json, log,  # noqa: E402
+                             notify, save_json, state_dir, write_status)
+
+NAME = "aide"
+CONF = "/etc/secwatch/aide.conf"
+D = state_dir(NAME)
+DB = os.path.join(D, "aide.db.gz")
+DB_NEW = os.path.join(D, "aide.db.new.gz")
+PACMAN_LOCAL = "/var/lib/pacman/local"
+PACMAN_LOG = "/var/log/pacman.log"
+DPKG_INFO = "/var/lib/dpkg/info"
+
+# Fichiers régénérés par les mises à jour (hooks pacman, triggers dpkg, scriptlets rpm) : expliqués s'il y a eu une transaction.
+GENERATED = [re.compile(p) for p in (
+    r"^/etc/ld\.so\.cache$",
+    r"^/etc/ssl/certs/",
+    r"^/etc/ca-certificates/extracted/",
+    r"^/etc/pacman\.d/gnupg/",
+    r"^/etc/dconf/db/",
+    r"^/etc/(passwd|shadow|group|gshadow|subuid|subgid)-?$",
+    r"\.pac(new|save)$",
+    r"^/etc/udev/hwdb\.bin$",
+    r"^/etc/fonts/",
+    r"^/etc/systemd/system/.*\.wants/",
+    r"^/usr/lib/modules/[^/]+/modules\.",
+    r"^/usr/lib/modules/[^/]+/(updates|extramodules)/",
+    r"^/usr/lib/ghc-[^/]+/lib/package\.conf\.d/",
+    r"^/usr/lib/locale/locale-archive$",
+    r"^/usr/lib/.*\.cache$",
+    r"^/usr/lib/udev/hwdb\.bin$",
+    r"^/boot/initramfs-.*\.img$",
+    r"^/boot/grub2?/",
+    r"^/etc/alternatives/",
+    r"^/etc/apparmor\.d/cache/",
+    r"^/etc/selinux/",
+)]
+
+# Fichiers modifiés par un service connu : expliqués si ce service a tourné depuis le
+# dernier scan. secwatch.ini : [integrity] explained_by_unit = /etc/hosts:mon-script.service, …
+BY_UNIT = dict(
+    item.strip().rsplit(":", 1)
+    for item in config().get("integrity", "explained_by_unit").split(",")
+    if ":" in item)
+
+# Comptés mais jamais alertés.
+INFO_ONLY = [re.compile(p) for p in (
+    r"/__pycache__/",
+)]
+
+# Zones sensibles (persistance, élévation de privilèges, démarrage).
+CRITICAL = [re.compile(p) for p in (
+    r"^/usr/(local/)?s?bin/",
+    r"^/usr/lib/.*\.so(\.[0-9.]+)?$",
+    r"^/usr/lib/modules/",
+    r"^/usr/lib/systemd/",
+    r"^/usr/share/libalpm/hooks/",
+    r"^/etc/(sudoers|sudoers\.d/)",
+    r"^/etc/pam\.d/",
+    r"^/etc/security/",
+    r"^/etc/(passwd|shadow|group|gshadow)$",
+    r"^/etc/ld\.so\.(preload|conf)",
+    r"^/etc/systemd/",
+    r"^/etc/(cron|anacrontab)",
+    r"^/var/spool/cron/",
+    r"^/etc/ssh/",
+    r"^/etc/profile",
+    r"^/etc/(bash\.bashrc|zsh/)",
+    r"^/etc/pacman\.(conf|d/hooks)",
+    r"^/etc/apt/(sources\.list|apt\.conf)",
+    r"^/etc/yum\.repos\.d/",
+    r"^/etc/xdg/autostart/",
+    r"^/etc/udev/rules\.d/",
+    r"^/etc/(modprobe\.d|modules-load\.d)/",
+    r"^/etc/hosts$",
+    r"^/boot/",
+    r"^/root/",
+    r"^/home/[^/]+/\.ssh/",
+    r"^/home/[^/]+/\.config/(systemd|autostart)/",
+    r"^/home/[^/]+/\.(zshrc|zprofile|zshenv|zlogin|bashrc|bash_profile|profile)$",
+)]
+
+
+def match_any(pats, path):
+    return any(p.search(path) for p in pats)
+
+
+# ---------------------------------------------------------------- pacman ---
+
+def last_package_transaction():
+    """Horodatage (epoch) de la dernière installation/mise à jour de paquets."""
+    last = 0
+    for db in ("/var/lib/dpkg/status", "/var/lib/rpm", "/usr/lib/sysimage/rpm"):
+        try:
+            last = max(last, os.path.getmtime(db))
+            for f in (glob.glob(os.path.join(db, "*")) if os.path.isdir(db) else []):
+                last = max(last, os.path.getmtime(f))
+        except OSError:
+            pass
+    try:
+        with open(PACMAN_LOG, errors="replace") as f:
+            for line in f:
+                if "[ALPM] transaction completed" in line and line.startswith("["):
+                    ts = line[1:line.index("]")]
+                    if re.search(r"[+-]\d{4}$", ts):
+                        ts = ts[:-2] + ":" + ts[-2:]
+                    try:
+                        last = max(last, datetime.fromisoformat(ts).timestamp())
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return last
+
+
+def unit_last_run(unit):
+    try:
+        out = subprocess.run(
+            ["systemctl", "show", "-P", "ExecMainStartTimestamp", "--timestamp=unix", unit],
+            capture_output=True, text=True, timeout=10).stdout.strip()
+        return int(out.lstrip("@")) if out.lstrip("@").isdigit() else 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0
+
+
+class NoPackages:
+    """Distribution sans base de paquets reconnue : rien n'est expliqué par les paquets."""
+    owner, backup = {}, set()
+
+    @staticmethod
+    def pkgname(o):
+        return str(o)
+
+    def matches_package(self, path):
+        return False
+
+
+class Dpkg:
+    """Debian / Ubuntu : propriétaires (*.list), empreintes md5 (*.md5sums), conffiles."""
+    def __init__(self):
+        self.owner, self.backup, self._md5 = {}, set(), {}
+        for lst in glob.glob(os.path.join(DPKG_INFO, "*.list")):
+            pkg = os.path.basename(lst)[:-5]
+            try:
+                with open(lst, errors="surrogateescape") as f:
+                    for line in f:
+                        line = line.rstrip("\n")
+                        if line and line != "/.":
+                            self.owner[line] = pkg
+            except OSError:
+                continue
+        for cf in glob.glob(os.path.join(DPKG_INFO, "*.conffiles")):
+            try:
+                with open(cf, errors="surrogateescape") as f:
+                    self.backup.update(l.strip() for l in f if l.strip())
+            except OSError:
+                pass
+
+    @staticmethod
+    def pkgname(pkg):
+        return pkg.split(":")[0]
+
+    def md5sums(self, pkg):
+        if pkg not in self._md5:
+            d = {}
+            try:
+                with open(os.path.join(DPKG_INFO, pkg + ".md5sums"), errors="surrogateescape") as f:
+                    for line in f:
+                        h, _, rel = line.rstrip("\n").partition("  ")
+                        d["/" + rel] = h
+            except OSError:
+                pass
+            self._md5[pkg] = d
+        return self._md5[pkg]
+
+    def matches_package(self, path):
+        pkg = self.owner.get(path)
+        if not pkg or not os.path.isfile(path) or os.path.islink(path):
+            return False
+        want = self.md5sums(pkg).get(path)
+        if not want:
+            return False
+        h = hashlib.md5()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest() == want
+
+
+class Rpm:
+    """Fedora / RHEL : propriétaire via rpm -qf, vérification via rpm -V (à la demande)."""
+    def __init__(self):
+        self._owner, self._bad, self.backup = {}, {}, set()
+
+    @property
+    def owner(self):
+        return self
+
+    def __contains__(self, path):
+        return self.get(path) is not None
+
+    def __getitem__(self, path):
+        return self.get(path)
+
+    def get(self, path, default=None):
+        if path not in self._owner:
+            p = subprocess.run(["rpm", "-qf", "--qf", "%{NAME}\n", path], capture_output=True, text=True)
+            self._owner[path] = p.stdout.split("\n")[0] if p.returncode == 0 else None
+            if self._owner[path]:
+                c = subprocess.run(["rpm", "-qc", self._owner[path]], capture_output=True, text=True)
+                self.backup.update(c.stdout.split())
+        return self._owner[path] if self._owner[path] is not None else default
+
+    @staticmethod
+    def pkgname(pkg):
+        return pkg
+
+    def matches_package(self, path):
+        pkg = self.get(path)
+        if not pkg:
+            return False
+        if pkg not in self._bad:
+            p = subprocess.run(["rpm", "-V", "--nomtime", pkg], capture_output=True, text=True)
+            self._bad[pkg] = {line.split()[-1] for line in p.stdout.splitlines() if line.strip()}
+        return path not in self._bad[pkg]
+
+
+def package_db():
+    if os.path.isdir(PACMAN_LOCAL):
+        return Pacman()
+    if os.path.isdir(DPKG_INFO):
+        return Dpkg()
+    if os.path.exists("/usr/bin/rpm"):
+        return Rpm()
+    return NoPackages()
+
+
+class Pacman:
+    def __init__(self):
+        self.owner = {}     # chemin -> dossier du paquet
+        self.backup = set()
+        self._mtree = {}
+        for pdir in glob.glob(os.path.join(PACMAN_LOCAL, "*")):
+            fpath = os.path.join(pdir, "files")
+            if not os.path.isfile(fpath):
+                continue
+            sec = None
+            with open(fpath, errors="surrogateescape") as f:
+                for line in f:
+                    line = line.rstrip("\n")
+                    if line.startswith("%"):
+                        sec = line
+                        continue
+                    if not line:
+                        continue
+                    if sec == "%FILES%":
+                        self.owner["/" + line.rstrip("/")] = pdir
+                    elif sec == "%BACKUP%":
+                        self.backup.add("/" + line.split("\t")[0])
+
+    @staticmethod
+    def pkgname(pdir):
+        return os.path.basename(pdir).rsplit("-", 2)[0]
+
+    def mtree(self, pdir):
+        if pdir in self._mtree:
+            return self._mtree[pdir]
+        entries, defaults = {}, {}
+        try:
+            with gzip.open(os.path.join(pdir, "mtree"), "rb") as f:
+                for raw in f:
+                    raw = raw.strip()
+                    if not raw or raw.startswith(b"#"):
+                        continue
+                    parts = raw.split(b" ")
+                    attrs = {}
+                    for kv in parts[1:]:
+                        if b"=" in kv:
+                            k, v = kv.split(b"=", 1)
+                            attrs[k.decode()] = v
+                    if parts[0] == b"/set":
+                        defaults.update(attrs)
+                        continue
+                    if parts[0] == b"/unset":
+                        continue
+                    p = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), parts[0])
+                    p = p.decode("utf-8", "surrogateescape")
+                    if p.startswith("./"):
+                        p = p[1:]
+                    a = dict(defaults)
+                    a.update(attrs)
+                    entries[p] = {k: v.decode("utf-8", "surrogateescape") for k, v in a.items()}
+        except OSError:
+            pass
+        self._mtree[pdir] = entries
+        return entries
+
+    def matches_package(self, path):
+        """True si le fichier sur disque correspond exactement à l'empreinte du paquet."""
+        pdir = self.owner.get(path)
+        if not pdir:
+            return False
+        e = self.mtree(pdir).get(path)
+        if not e:
+            return False
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        on_vfat = path.startswith("/boot/")   # droits sans signification sur l'ESP
+        if not on_vfat:
+            if "mode" in e and (st.st_mode & 0o7777) != int(e["mode"], 8):
+                return False
+            if "uid" in e and st.st_uid != int(e["uid"]):
+                return False
+            if "gid" in e and st.st_gid != int(e["gid"]):
+                return False
+        t = e.get("type", "file")
+        if t == "link":
+            target = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), e.get("link", ""))
+            return os.path.islink(path) and os.readlink(path) == target
+        if t == "dir":
+            return os.path.isdir(path)
+        if "sha256digest" not in e or not os.path.isfile(path) or os.path.islink(path):
+            return False
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest() == e["sha256digest"]
+
+
+def kernel_image_explained(path):
+    """/boot/vmlinuz-* est une copie de /usr/lib/modules/*/vmlinuz (paquet noyau)."""
+    if not re.match(r"^/boot/vmlinuz-", path) or not os.path.isfile(path):
+        return False
+    def sha(p):
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    mine = sha(path)
+    return any(sha(k) == mine for k in glob.glob("/usr/lib/modules/*/vmlinuz"))
+
+
+# ------------------------------------------------------------------ AIDE ---
+
+def run_aide(mode):
+    p = subprocess.run(["aide", "-c", CONF, mode], capture_output=True, text=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+def main():
+    os.makedirs(REPORTS, mode=0o700, exist_ok=True)
+    meta_path = os.path.join(D, "meta.json")
+    meta = load_json(meta_path, {})
+    started = int(time.time())
+
+    if not os.path.exists(DB):
+        rc, out, err = run_aide("--init")
+        if rc != 0 or not os.path.exists(DB_NEW):
+            log(err)
+            notify("⚠️ secwatch/AIDE — %s\nÉchec de la création de la base (code %d)." % (HOST, rc))
+            sys.exit(1)
+        os.replace(DB_NEW, DB)
+        meta["baseline"] = started
+        save_json(meta_path, meta)
+        try:
+            n = json.loads(out).get("number_of_entries", {}).get("total", "?")
+        except ValueError:
+            n = "?"
+        write_status(NAME, True, "base initiale créée (%s entrées)" % n,
+                     {"aide_critical": 0, "aide_unexplained": 0, "aide_explained": 0, "aide_info": 0},
+                     {"history": []})
+        notify("🛡️ secwatch/AIDE — %s\nBase d'intégrité initiale créée (%s entrées). "
+               "Les scans quotidiens comparent désormais à cette base." % (HOST, n), silent=True)
+        return
+
+    baseline = meta.get("baseline", 0)
+    rc, out, err = run_aide("--update")
+    if rc > 7 or not os.path.exists(DB_NEW):
+        log(err)
+        notify("⚠️ secwatch/AIDE — %s\nLe scan a échoué (code %d). Voir : journalctl -u secwatch-aide" % (HOST, rc))
+        sys.exit(1)
+    try:
+        report = json.loads(out) if out.strip() else {}
+    except ValueError:
+        log("rapport JSON illisible")
+        report = {}
+
+    added = report.get("added", {}) or {}
+    removed = report.get("removed", {}) or {}
+    changed = report.get("changed", {}) or {}
+    details = report.get("details", {}) or {}
+
+    pac = package_db() if (added or removed or changed) else None
+    pacman_since = last_package_transaction() > baseline
+    unit_runs = {}
+
+    def unit_ran(path):
+        u = BY_UNIT.get(path)
+        if not u:
+            return False
+        if u not in unit_runs:
+            unit_runs[u] = unit_last_run(u)
+        return unit_runs[u] > baseline
+
+    alerts, info, explained = [], [], 0
+
+    def classify(path, kind):
+        nonlocal explained
+        if match_any(INFO_ONLY, path):
+            info.append((kind, path))
+            return
+        if kind in ("ajouté", "modifié"):
+            if pac.matches_package(path):
+                explained += 1
+                return
+            owned = path in pac.owner
+            if pacman_since and match_any(GENERATED, path):
+                explained += 1
+                return
+            if unit_ran(path) or kernel_image_explained(path):
+                explained += 1
+                return
+            if owned and path in pac.backup:
+                why = "config du paquet %s modifiée" % pac.pkgname(pac.owner[path])
+            elif owned:
+                why = "≠ paquet %s" % pac.pkgname(pac.owner[path])
+            else:
+                why = "hors paquet"
+            d = details.get(path, {})
+            perm = d.get("perm", {}) if isinstance(d, dict) else {}
+            if isinstance(perm, dict) and "s" in str(perm.get("new", "")) and "s" not in str(perm.get("old", "")):
+                why += ", bit setuid/setgid ajouté"
+                sev = "🔴"
+            else:
+                sev = "🔴" if match_any(CRITICAL, path) else "🟠"
+            alerts.append((sev, kind, path, why))
+        else:  # supprimé
+            if path in pac.owner:
+                alerts.append(("🔴", kind, path, "fichier du paquet %s absent" % pac.pkgname(pac.owner[path])))
+            elif pacman_since:
+                explained += 1
+            else:
+                alerts.append(("🔴" if match_any(CRITICAL, path) else "🟠", kind, path, "hors paquet"))
+
+    for p in added:
+        classify(p, "ajouté")
+    for p in changed:
+        classify(p, "modifié")
+    for p in removed:
+        classify(p, "supprimé")
+
+    os.replace(DB_NEW, DB)
+    meta["baseline"] = started
+    save_json(meta_path, meta)
+
+    day = time.strftime("%Y-%m-%d")
+    save_json(os.path.join(REPORTS, "aide-%s.json" % day), {
+        "baseline": baseline, "scan": started, "pacman_since": pacman_since,
+        "alerts": alerts, "info": info, "explained": explained, "raw": report})
+    for old in sorted(glob.glob(os.path.join(REPORTS, "aide-*.json")))[:-60]:
+        os.remove(old)
+
+    crit = sum(1 for a in alerts if a[0] == "🔴")
+    prev = load_json(os.path.join(D, "status.json"), {})
+    history = (prev.get("history") or [])[-29:] + [[started, len(alerts), crit]]
+    write_status(NAME, True,
+                 "%d inexpliqué(s) dont %d sensible(s), %d expliqué(s)" % (len(alerts), crit, explained),
+                 {"aide_critical": crit, "aide_unexplained": len(alerts),
+                  "aide_explained": explained, "aide_info": len(info)},
+                 {"history": history})
+
+    if alerts:
+        alerts.sort(key=lambda a: (a[0] != "🔴", a[2]))
+        lines = ["🛡️ secwatch/AIDE — %s" % HOST,
+                 "%d changement(s) non expliqué(s) par les paquets depuis le %s :" % (len(alerts), fmt_time(baseline))]
+        for sev, kind, path, why in alerts[:25]:
+            lines.append("%s %s %s (%s)" % (sev, kind, path, why))
+        if len(alerts) > 25:
+            lines.append("… +%d autres" % (len(alerts) - 25))
+        lines.append("")
+        lines.append("Détail : %s/aide-%s.json" % (REPORTS, day))
+        lines.append("Si c'est vous (config éditée, installation manuelle), rien à faire : la base est à jour.")
+        notify("\n".join(lines), silent=(crit == 0))
+
+
+if __name__ == "__main__":
+    main()

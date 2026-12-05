@@ -1,0 +1,156 @@
+#!/usr/bin/python3 -I
+"""secwatch-report publish | digest | failure <unité> | test
+
+publish : renvoie les dernières valeurs de chaque contrôle à Netdata (toutes les 5 min,
+          pour que les graphiques restent continus entre deux scans) et relance
+          un contrôle en retard ou en échec (rattrapage, au plus 1 fois / 12 h).
+digest  : résumé hebdomadaire sur ntfy + alerte si un contrôle ne tourne plus.
+failure : appelé quand un contrôle échoue (OnFailure= sous Linux).
+test    : message de test.
+"""
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import (CHECKS, HOST, IS_WINDOWS, STATE_ROOT, config, fmt_time,  # noqa: E402
+                             gauge, load_json, log, notify, save_json, status_path)
+
+CATCHUP_STATE = os.path.join(STATE_ROOT, "catchup.json")
+CATCHUP_MIN_UPTIME = 20 * 60        # laisser d'abord le planificateur rattraper au démarrage
+CATCHUP_RETRY_EVERY = 12 * 3600     # au plus une relance de rattrapage par contrôle / 12 h
+EVENT_CHECK = "events" if IS_WINDOWS else "journal"
+
+
+def statuses():
+    return {k: load_json(status_path(k), None) for k in CHECKS}
+
+
+def uptime():
+    if IS_WINDOWS:
+        import ctypes
+        return ctypes.windll.kernel32.GetTickCount64() / 1000
+    with open("/proc/uptime") as f:
+        return float(f.read().split()[0])
+
+
+def busy(meta):
+    if IS_WINDOWS:
+        from secwatch_win import tasks_info
+        return tasks_info().get(meta["task"], {}).get("state") == "Running"
+    p = subprocess.run(["systemctl", "show", "-P", "ActiveState", meta["unit"]], capture_output=True, text=True)
+    return p.stdout.strip() in ("active", "activating", "reloading", "deactivating")
+
+
+def start(meta):
+    if IS_WINDOWS:
+        from secwatch_win import run_task
+        return run_task(meta["task"])
+    subprocess.run(["systemctl", "reset-failed", meta["unit"]], capture_output=True)
+    r = subprocess.run(["systemctl", "start", "--no-block", meta["unit"]], capture_output=True, text=True)
+    return r.returncode == 0, r.stderr.strip()[:200]
+
+
+def publish():
+    sts = statuses()
+    for k, st in sts.items():
+        if st and st.get("metrics") and k != EVENT_CHECK:
+            gauge(st["metrics"])
+    catchup(sts)
+
+
+def catchup(sts):
+    """Couvre ce que le planificateur ne couvre pas : scan interrompu par un arrêt du PC,
+    ou échec persistant malgré les relances."""
+    if uptime() < CATCHUP_MIN_UPTIME:
+        return
+    now = time.time()
+    tried = load_json(CATCHUP_STATE, {})
+    changed = False
+    for k, meta in CHECKS.items():
+        if meta.get("grace") is None:
+            continue
+        st = sts.get(k)
+        due = (not st) or (not st.get("ok", True)) or (now - st.get("last_run", 0) > meta["period"] + meta["grace"])
+        if not due or now - tried.get(k, 0) < CATCHUP_RETRY_EVERY or busy(meta):
+            continue
+        ok, err = start(meta)
+        tried[k] = int(now)
+        changed = True
+        log("rattrapage: %s lancé (%s)" % (k, "ok" if ok else err))
+    if changed:
+        save_json(CATCHUP_STATE, tried)
+
+
+def ago(ts):
+    s = int(time.time() - ts)
+    if s < 3600:
+        return "il y a %d min" % (s // 60)
+    if s < 86400:
+        return "il y a %d h" % (s // 3600)
+    return "il y a %d j" % (s // 86400)
+
+
+def digest():
+    now = time.time()
+    sts = statuses()
+    lines = ["📊 secwatch — résumé hebdo — %s" % HOST]
+    stale = []
+    for k, meta in CHECKS.items():
+        st = sts.get(k)
+        if not st:
+            lines.append("❔ %s : jamais exécuté" % meta["label"])
+            stale.append(k)
+            continue
+        late = now - st.get("last_run", 0) > 2 * meta["period"] + 3600
+        icon = "⚠️" if (late or not st.get("ok", True)) else "✅"
+        if late:
+            stale.append(k)
+        lines.append("%s %s : %s (%s)" % (icon, meta["label"], st.get("summary", "?"), ago(st.get("last_run", 0))))
+
+    integ = sts.get("integrity" if IS_WINDOWS else "aide") or {}
+    week = [h for h in integ.get("history", []) if h[0] > now - 7 * 86400]
+    if week:
+        lines.append("   Intégrité sur 7 j : %d changement(s) inexpliqué(s), dont %d sensible(s)"
+                     % (sum(h[1] for h in week), sum(h[2] for h in week)))
+    j = sts.get(EVENT_CHECK) or {}
+    tot = {}
+    for day, counts in (j.get("daily") or {}).items():
+        if time.mktime(time.strptime(day, "%Y-%m-%d")) > now - 7 * 86400:
+            for c, n in counts.items():
+                tot[c] = tot.get(c, 0) + n
+    lines.append("   Événements sur 7 j : %d échec(s) de connexion · %d verrouillage(s) · %d manque(s) de mémoire"
+                 " · %d USB · %d compte(s) modifié(s)"
+                 % (tot.get("auth_fail", 0), tot.get("auth_lock", 0), tot.get("oom", 0),
+                    tot.get("usb", 0), tot.get("account", 0)))
+    lines.append("")
+    lines.append("Tableau de bord : http://127.0.0.1:%s" % config().get("dashboard", "port"))
+    notify("\n".join(lines), silent=not stale)
+
+
+def failure(unit):
+    hint = ("Observateur d'événements › Planificateur de tâches" if IS_WINDOWS
+            else "journalctl -u %s -n 50" % unit)
+    notify("⚠️ secwatch — %s\nLe contrôle %s a échoué.\nVoir : %s" % (HOST, unit, hint))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "publish":
+        publish()
+    elif cmd == "digest":
+        digest()
+    elif cmd == "failure" and len(sys.argv) > 2:
+        failure(sys.argv[2])
+    elif cmd == "test":
+        ok = notify("✅ secwatch — %s\nMessage de test : les alertes ntfy fonctionnent (%s)."
+                    % (HOST, fmt_time(time.time())))
+        sys.exit(0 if ok else 1)
+    else:
+        print(__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

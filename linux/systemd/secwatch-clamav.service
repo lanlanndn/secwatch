@@ -1,0 +1,30 @@
+[Unit]
+Description=secwatch : antivirus ClamAV (scan)
+Wants=network-online.target
+After=network-online.target
+OnFailure=secwatch-failure@%n.service
+
+# relances en cas d'échec : 3 nouvelles tentatives, puis alerte
+StartLimitIntervalSec=12h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/secwatch/secwatch-clamav
+LoadCredential=ntfy.env:/etc/secwatch/ntfy.env
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+TimeoutStartSec=6h
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/secwatch
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+Restart=on-failure
+RestartMode=direct
+RestartSec=20min

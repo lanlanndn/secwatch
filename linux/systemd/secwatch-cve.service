@@ -1,0 +1,28 @@
+[Unit]
+Description=secwatch : vulnérabilités des paquets (CVE)
+Wants=network-online.target
+After=network-online.target
+OnFailure=secwatch-failure@%n.service
+
+# relances en cas d'échec : 3 nouvelles tentatives, puis alerte
+StartLimitIntervalSec=12h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/secwatch/secwatch-cve
+LoadCredential=ntfy.env:/etc/secwatch/ntfy.env
+# root (sans DynamicUser) : dnf doit pouvoir rafraîchir son cache de métadonnées
+StateDirectory=secwatch-cve
+ProtectSystem=strict
+ReadWritePaths=-/var/cache/dnf -/var/cache/libdnf5
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+Restart=on-failure
+RestartMode=direct
+RestartSec=15min

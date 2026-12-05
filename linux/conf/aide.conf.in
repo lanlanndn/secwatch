@@ -1,0 +1,52 @@
+# secwatch — configuration AIDE (scan quotidien, lancé par secwatch-aide)
+# Modèle : install.sh duplique les lignes contenant @HOME@ pour chaque dossier personnel.
+database_in=file:/var/lib/secwatch/aide/aide.db.gz
+database_out=file:/var/lib/secwatch/aide/aide.db.new.gz
+gzip_dbout=yes
+num_workers=2
+warn_dead_symlinks=no
+report_format=json
+report_url=stdout
+report_level=changed_attributes
+
+# Fichiers : droits, propriétaire, taille, liens, empreinte, type.
+# Dossiers : pas la taille (elle varie à chaque création de fichier).
+FILES = p+u+g+s+n+sha256+ftype
+DIRS  = p+u+g+ftype
+
+# --- Exclusions (fichiers qui changent tout seuls, sans enjeu) ---
+!/etc/\.updated$
+!/etc/\.pwd\.lock$
+!/etc/adjtime$
+!/etc/printcap$
+!/etc/cups(/|$)
+!/etc/resolv\.conf$
+!/etc/pacman\.d/gnupg/(random_seed|.*\.lock|S\..*)$
+!/etc/lvm/(archive|backup)(/|$)
+!/etc/mtab$
+!/boot/System.Volume.Information(/|$)
+!@HOME@/\.ssh/known_hosts(\.old)?$
+
+# --- Système ---
+/etc                       f,l FILES
+/etc                       d   DIRS
+/boot                      f,l FILES
+/boot                      d   DIRS
+/usr/bin                   f,l FILES
+/usr/bin                   d   DIRS
+/usr/sbin                  f,l FILES
+/usr/sbin                  d   DIRS
+/usr/lib                   f,l FILES
+/usr/lib                   d   DIRS
+/usr/local                 f,l FILES
+/usr/local                 d   DIRS
+/usr/share/libalpm/hooks   f,l FILES
+/var/spool/cron            f,l FILES
+
+# --- Points de persistance utilisateur ---
+/root/\.ssh                                   f,l FILES
+/root/\.(bashrc|bash_profile|profile|zshrc)$  f   FILES
+@HOME@/\.ssh                                  f,l FILES
+@HOME@/\.config/systemd                       f,l FILES
+@HOME@/\.config/autostart                     f,l FILES
+@HOME@/\.(zshrc|zprofile|zshenv|zlogin|bashrc|bash_profile|profile)$  f FILES

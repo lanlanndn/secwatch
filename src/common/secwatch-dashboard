@@ -1,0 +1,502 @@
+#!/usr/bin/python3 -I
+"""Tableau de bord local secwatch : http://127.0.0.1:19990 (Linux et Windows)
+
+Lecture seule, sauf « relancer un contrôle » (POST protégé par un jeton aléatoire
+généré au démarrage, vérification des en-têtes Host et Origin, liste blanche de contrôles).
+Les graphiques de performance viennent de Netdata (127.0.0.1:19999) s'il est installé.
+
+  secwatch-dashboard            serveur normal
+  secwatch-dashboard --demo     données fictives (captures d'écran, découverte)
+  secwatch-dashboard --demo=windows   idem, en simulant une machine Windows
+"""
+import glob
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+if "--demo=windows" in sys.argv:
+    os.environ["SECWATCH_DEMO_PLATFORM"] = "windows"
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import (CHECKS, CONF_DIR, HOST, IS_WINDOWS, REPORTS, STATE_ROOT,  # noqa: E402
+                             config, load_json, status_path)
+
+CFG = config()
+BIND = "127.0.0.1"
+PORT = next((int(a.split("=", 1)[1]) for a in sys.argv if a.startswith("--port=")), CFG.getint("dashboard", "port"))
+HTML_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "dashboard.html")
+NETDATA = CFG.get("netdata", "url").rstrip("/")
+TOKEN = secrets.token_urlsafe(24)
+ALLOWED_HOSTS = {"127.0.0.1:%d" % PORT, "localhost:%d" % PORT}
+DEMO = any(a.startswith("--demo") for a in sys.argv)
+EVENT_CHECK = "events" if IS_WINDOWS else "journal"
+EXTRA_RUN = {"clamav": ("clamav-full", "secwatch-clamav-full.service", "Scan complet"),
+             "defender": ("defender-full", "defender-full", "Scan complet")}
+
+_cache = {}
+
+
+def cached(key, ttl, fn):
+    hit = _cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    val = fn()
+    _cache[key] = (time.time(), val)
+    return val
+
+
+def sh(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# ------------------------------------------------------- planificateur ---
+
+def unit_info(unit, props):
+    out = sh("systemctl", "show", "--timestamp=unix", "-p", ",".join(props), unit)
+    d = {}
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        d[k] = v
+    return d
+
+
+def ts_of(v):
+    m = re.match(r"@(\d+)", v or "")
+    return int(m.group(1)) if m else None
+
+
+def sched():
+    """État du planificateur : {clé de lancement: {running, next, failed}}."""
+    out = {}
+    if IS_WINDOWS:
+        from secwatch_win import tasks_info
+        for name, i in cached("tasks", 10, tasks_info).items():
+            out[name] = {"running": i.get("state") == "Running", "next": i.get("next"),
+                         "failed": i.get("result") not in (None, 0, 267009, 267011)}  # 0x41301/0x41303
+        return out
+    units = {k: m["unit"] for k, m in CHECKS.items() if m.get("unit")}
+    units["clamav-full"] = "secwatch-clamav-full.service"
+    for k, unit in units.items():
+        u = unit_info(unit, ["ActiveState", "Result"])
+        t = unit_info(unit.replace(".service", ".timer"), ["NextElapseUSecRealtime"])
+        out[k] = {"running": u.get("ActiveState") in ("activating", "active", "reloading"),
+                  "next": ts_of(t.get("NextElapseUSecRealtime")),
+                  "failed": u.get("Result") not in (None, "", "success")}
+    j = unit_info("secwatch-journal.service", ["ActiveState"])
+    out["journal"] = {"running": j.get("ActiveState") == "active", "next": None, "failed": False}
+    return out
+
+
+def launch(key):
+    if IS_WINDOWS:
+        from secwatch_win import run_task
+        return run_task(key)
+    unit = "secwatch-clamav-full.service" if key == "clamav-full" else CHECKS[key]["unit"]
+    if unit_info(unit, ["ActiveState"]).get("ActiveState") in ("activating", "active"):
+        return False, "déjà en cours"
+    subprocess.run(["systemctl", "reset-failed", unit], capture_output=True)
+    r = subprocess.run(["systemctl", "start", "--no-block", unit], capture_output=True, text=True)
+    return r.returncode == 0, r.stderr.strip()[:200]
+
+
+def runnable_keys():
+    keys = {k for k, m in CHECKS.items() if m.get("unit") or m.get("task")}
+    keys.add("defender-full" if IS_WINDOWS else "clamav-full")
+    return keys
+
+
+# ------------------------------------------------------------- données ---
+
+def read_alerts(limit=150):
+    rows = []
+    paths = {os.path.join(STATE_ROOT, "alerts.jsonl")}
+    for k in CHECKS:
+        paths.add(os.path.join(os.path.dirname(status_path(k)), "alerts.jsonl"))
+    for p in paths:
+        try:
+            with open(p, encoding="utf-8") as f:
+                for line in f.readlines()[-limit:]:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass
+        except OSError:
+            continue
+    rows.sort(key=lambda r: r.get("ts", 0), reverse=True)
+    return rows[:limit]
+
+
+def checks(statuses):
+    now = time.time()
+    sc = sched()
+    res = []
+    for k, m in CHECKS.items():
+        st = statuses.get(k) or {}
+        s = sc.get(k, {})
+        last = st.get("last_run", 0)
+        if not st:
+            state = "never"
+        elif not st.get("ok", True) or s.get("failed"):
+            state = "error"
+        elif now - last > 2 * m["period"] + 3600:
+            state = "late"
+        else:
+            state = "ok"
+        summary = st.get("summary") or "Pas encore de résultat"
+        if k == EVENT_CHECK and st:
+            mt = st.get("metrics") or {}
+            summary = "24 h : %d échec(s) de connexion, %d manque(s) de mémoire, %d clé(s) USB" % (
+                mt.get("j_auth_fail_24h", 0), mt.get("j_oom_24h", 0), mt.get("j_usb_24h", 0))
+        item = {"key": k, "label": m["label"], "tool": m["tool"], "state": state, "summary": summary,
+                "last_run": last or None, "next": s.get("next"), "running": bool(s.get("running")),
+                "runnable": k in runnable_keys() and k != EVENT_CHECK, "continuous": k == "journal",
+                "extra": []}
+        if k in EXTRA_RUN:
+            ek, _, lbl = EXTRA_RUN[k]
+            item["extra"].append({"key": ek, "label": lbl, "running": bool(sc.get(ek, {}).get("running"))})
+        res.append(item)
+    return res
+
+
+def card(title, sub="", head=None, rows=None, empty="", mono=(), **kw):
+    c = {"title": title, "sub": sub}
+    if head is not None:
+        c["table"] = {"head": head, "rows": rows or [], "empty": empty, "mono": list(mono)}
+    c.update(kw)
+    return c
+
+
+def fdate(ts):
+    return time.strftime("%d/%m %H:%M", time.localtime(ts)) if ts else "—"
+
+
+def details(S):
+    out = []
+    integ = "integrity" if IS_WINDOWS else "aide"
+    st = S.get(integ) or {}
+    if IS_WINDOWS:
+        rep = st.get("report")
+    elif DEMO:
+        rep = S.get("_aide_report")
+    else:
+        files = sorted(glob.glob(os.path.join(REPORTS, "aide-*.json")))
+        r = load_json(files[-1], {}) if files else {}
+        rep = {"scan": r.get("scan"), "alerts": r.get("alerts", [])[:200],
+               "explained": r.get("explained", 0)} if files else None
+    hist = (st.get("history") or [])[-30:]
+    out.append(card(
+        CHECKS[integ]["label"] + (" (AIDE)" if not IS_WINDOWS else ""),
+        "Dernier scan %s · %d changement(s) expliqué(s) par les mises à jour" % (fdate(rep.get("scan")), rep.get("explained", 0))
+        if rep else "Pas encore de rapport",
+        ["", "Type", "Élément", "Raison"], [[a[0], a[1], a[2], a[3]] for a in (rep or {}).get("alerts", [])],
+        "Aucun changement inexpliqué au dernier scan ✅", mono=[2],
+        bars={"values": [h[1] for h in hist], "labels": [fdate(h[0]) for h in hist],
+              "title": "Changements inexpliqués, 30 derniers scans"} if hist else None))
+
+    av = "defender" if IS_WINDOWS else "clamav"
+    st = S.get(av) or {}
+    mt = st.get("metrics") or {}
+    if st.get("last_run"):
+        sub = "Dernier scan %s %s · dernier scan complet %s · signatures de %s j" % (
+            st.get("mode", ""), fdate(st.get("last_run")), fdate(st.get("last_full")),
+            mt.get("av_sig_age_days", mt.get("clamav_sig_age_days", "?")))
+        if IS_WINDOWS:
+            sub += " · temps réel " + ("actif" if mt.get("av_realtime", 1) else "COUPÉ")
+    else:
+        sub = "Premier scan pas encore terminé"
+    out.append(card("Antivirus (%s)" % ("Microsoft Defender" if IS_WINDOWS else "ClamAV"), sub,
+                    ["Fichier", "Menace"], st.get("infected") or [], "Aucun fichier suspect au dernier scan ✅",
+                    mono=[0], foot=("Dossiers surveillés : " + ", ".join(st["roots"])) if st.get("roots") else None))
+
+    st = S.get("ports") or {}
+    out.append(card("Ports joignables depuis le réseau",
+                    "%s port(s) local(aux) en plus, invisibles depuis le réseau" % (st.get("metrics") or {}).get("ports_local", "?"),
+                    ["Service"], [[x] for x in st.get("exposed") or []], "Aucun port exposé ✅", mono=[0]))
+
+    cv = "updates" if IS_WINDOWS else "cve"
+    st = S.get(cv) or {}
+    mt = st.get("metrics") or {}
+    if IS_WINDOWS:
+        out.append(card("Mises à jour de sécurité (Windows Update)",
+                        "%s en attente · %s critique(s)/importante(s) · dernière installation %s" % (
+                            mt.get("cve_fixable", "?"), mt.get("cve_high", "?"), fdate(st.get("last_install"))),
+                        ["Mise à jour en attente"], [[x] for x in st.get("fixable") or []],
+                        "Windows est à jour ✅"))
+    else:
+        out.append(card("Failles des paquets (CVE)",
+                        "%s corrigeable(s) · %s sans correctif publié · %s de gravité haute%s" % (
+                            mt.get("cve_fixable", "?"), mt.get("cve_unfixed", "?"), mt.get("cve_high", "?"),
+                            " · moteur : " + st["engine"] if st.get("engine") else ""),
+                        ["Paquet à mettre à jour"], [[x] for x in st.get("fixable") or []],
+                        "Rien à mettre à jour ✅ (les failles sans correctif publié ne demandent pas d'action)", mono=[0]))
+
+    if not IS_WINDOWS:
+        rk = load_json(os.path.join(STATE_ROOT, "rkhunter", "warnings.json"), []) if not DEMO else S.get("_rk", [])
+        out.append(card("Rootkits (rkhunter)", "%d avertissement(s) connu(s)" % len(rk),
+                        ["Avertissement"], [[x] for x in rk], "Aucun avertissement ✅"))
+
+    hd = "hardening" if IS_WINDOWS else "lynis"
+    st = S.get(hd) or {}
+    idx = (st.get("metrics") or {}).get("lynis_index")
+    if IS_WINDOWS or DEMO:
+        warns, sugg = st.get("warnings") or [], st.get("suggestions") or []
+    else:
+        warns, sugg = lynis_report()
+    c = card("Durcissement (%s)" % ("audit Windows" if IS_WINDOWS else "Lynis"),
+             "Indice %s/100" % (idx if idx is not None else "?"),
+             ["Test", "Avertissement"], warns, "Aucun avertissement ✅", mono=[0], meter=idx or 0)
+    if sugg:
+        c["more"] = {"summary": "%d suggestion(s)" % len(sugg), "head": ["Test", "Suggestion"],
+                     "rows": sugg[:60], "mono": [0]}
+    out.append(c)
+
+    st = S.get(EVENT_CHECK) or {}
+    days = [time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400)) for i in range(29, -1, -1)]
+    cat = {"auth_fail": "Échec de connexion", "auth_lock": "Compte verrouillé", "oom": "Manque de mémoire",
+           "usb": "Clé USB", "account": "Compte modifié"}
+    out.append(card(CHECKS[EVENT_CHECK]["label"],
+                    "Connexions ratées, verrouillages, manques de mémoire, clés USB, comptes modifiés",
+                    ["Quand", "Type", "Détail"],
+                    [[fdate(e[0]), cat.get(e[1], e[1]), "%s: %s" % (e[3], e[4])] for e in reversed((st.get("events") or [])[-25:])],
+                    "Aucun événement enregistré pour l'instant.", mono=[2],
+                    bars={"values": [sum(((st.get("daily") or {}).get(d) or {}).values()) for d in days],
+                          "labels": days, "title": "Événements par jour, 30 jours"}))
+    return out
+
+
+def lynis_report():
+    w, s = [], []
+    try:
+        with open("/var/log/lynis-report.dat", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                for key, dest in (("warning[]=", w), ("suggestion[]=", s)):
+                    if line.startswith(key):
+                        test, _, rest = line[len(key):].partition("|")
+                        dest.append([test, rest.split("|")[0]])
+    except OSError:
+        pass
+    return w, s
+
+
+def du(path):
+    tot = 0
+    if os.path.isfile(path):
+        return os.path.getsize(path)
+    for dp, _, fn in os.walk(path, onerror=lambda e: None):
+        for n in fn:
+            try:
+                tot += os.lstat(os.path.join(dp, n)).st_size
+            except OSError:
+                pass
+    return tot or None
+
+
+def resources():
+    if IS_WINDOWS:
+        mem = None
+        try:
+            from secwatch_win import ps
+            mem = int(ps("(Get-Process -Id %d).WorkingSet64" % os.getpid(), timeout=30).strip() or 0)
+        except Exception:
+            pass
+        return {"units": [{"label": "Ce tableau de bord", "active": True, "mem": mem},
+                          {"label": "Contrôles planifiés (seulement pendant leur exécution)", "active": False, "mem": None}],
+                "disk": [{"label": "Bases, états et rapports secwatch", "bytes": du(CONF_DIR)}],
+                "ram_note": "Les contrôles sont des tâches planifiées : ils ne consomment de la mémoire que pendant leur exécution.",
+                "disk_note": "Defender et Windows Update font partie de Windows : non comptés."}
+    units = [("netdata.service", "Netdata (performances + graphiques)"),
+             ("opensnitchd.service", "OpenSnitch (pare-feu applicatif)"),
+             ("secwatch-journal.service", "Veille du journal"),
+             ("secwatch-dashboard.service", "Ce tableau de bord"),
+             ("cockpit.service", "Cockpit (seulement quand ouvert)")]
+    rows = []
+    for unit, label in units:
+        i = unit_info(unit, ["MemoryCurrent", "ActiveState", "LoadState"])
+        if i.get("LoadState") == "not-found":
+            continue
+        mem = i.get("MemoryCurrent", "")
+        rows.append({"label": label, "active": i.get("ActiveState") == "active",
+                     "mem": int(mem) if mem.isdigit() else None})
+    disk = [("Netdata (historique)", du("/var/cache/netdata")),
+            ("Signatures ClamAV", du("/var/lib/clamav")),
+            ("Base AIDE + rapports", sum(filter(None, [du(STATE_ROOT), du(REPORTS)])))]
+    return {"units": rows, "disk": [{"label": l, "bytes": b} for l, b in disk if b],
+            "ram_note": "Mémoire comptée par systemd (cache inclus). Les scans nocturnes (AIDE, ClamAV ~1 Go) "
+                        "ne consomment de la RAM que pendant leur exécution.",
+            "disk_note": "Historique Netdata plafonné à ~900 Mo (7 j détaillé, 3 mois, 2 ans)."}
+
+
+def links():
+    out = []
+    if not IS_WINDOWS and os.path.exists("/usr/lib/systemd/system/cockpit.socket"):
+        out.append({"href": "https://127.0.0.1:9090", "title": "Cockpit", "sub": "Services, journaux, mises à jour, comptes"})
+    if IS_WINDOWS:
+        out.append({"href": "windowsdefender://threat/", "title": "Sécurité Windows", "sub": "Historique de protection, analyses"})
+    out.append({"href": NETDATA, "title": "Netdata complet", "sub": "Toutes les métriques, alarmes (si installé)"})
+    return out
+
+
+def state():
+    if DEMO:
+        return demo_state()
+    S = {k: load_json(status_path(k), None) for k in CHECKS}
+    return {"host": HOST, "now": int(time.time()), "platform": "windows" if IS_WINDOWS else "linux",
+            "checks": checks(S), "details": cached("details", 30, lambda: details(S)),
+            "alerts": read_alerts(), "resources": cached("res", 60, resources), "links": links()}
+
+
+# ------------------------------------------------------- performances ---
+
+PERF_PATTERNS = {  # clé -> regex sur l'identifiant du graphique Netdata (premier trouvé)
+    "cpu": r"^system\.cpu$", "ram": r"^system\.ram$", "load": r"^system\.load$",
+    "net": r"^system\.net$", "io": r"^system\.io$",
+    "temp": r"^sensors\.(temperature_)?(coretemp|k10temp|zenpower|cpu_thermal|acpitz).*(package|tctl|tdie|temp1)",
+    "nvme": r"^sensors\.(temperature_)?nvme.*composite",
+    "battery": r"^powersupply_capacity\.",
+}
+
+
+def perf_charts():
+    try:
+        with urllib.request.urlopen(NETDATA + "/api/v1/charts", timeout=10) as r:
+            ids = sorted(json.load(r).get("charts", {}))
+    except Exception:
+        return {}
+    out = {}
+    for k, pat in PERF_PATTERNS.items():
+        m = next((c for c in ids if re.search(pat, c, re.I)), None)
+        if m:
+            out[k] = m
+    return out
+
+
+def perf(rng):
+    if DEMO:
+        return demo_perf(int(rng))
+    after = -max(300, min(int(rng), 2 * 365 * 86400))
+    out = {}
+    for key, chart in cached("charts", 3600, perf_charts).items():
+        q = urllib.parse.urlencode({"chart": chart, "after": after, "points": 150, "group": "average",
+                                    "format": "json", "options": "abs|flip|null2zero"})
+        try:
+            with urllib.request.urlopen("%s/api/v1/data?%s" % (NETDATA, q), timeout=10) as r:
+                d = json.load(r)
+            out[key] = {"labels": d.get("labels", []), "data": d.get("data", [])}
+        except Exception:
+            out[key] = None
+    return out
+
+
+# ---------------------------------------------------------------- démo ---
+
+def demo_state():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "demo"))
+    import demo_data
+    S = demo_data.statuses(IS_WINDOWS)
+    st = {"host": "DESKTOP-DEMO" if IS_WINDOWS else demo_data.HOST, "now": int(time.time()), "platform": "windows" if IS_WINDOWS else "linux",
+          "details": details(S), "alerts": demo_data.alerts(IS_WINDOWS),
+          "resources": demo_data.resources(IS_WINDOWS), "links": links()}
+    global sched
+    real = sched
+    sched = lambda: demo_data.sched(IS_WINDOWS)  # noqa: E731
+    try:
+        st["checks"] = checks(S)
+    finally:
+        sched = real
+    return st
+
+
+def demo_perf(rng):
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "demo"))
+    import demo_data
+    return demo_data.perf(rng)
+
+
+# ------------------------------------------------------------- serveur ---
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "secwatch"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _host_ok(self):
+        return self.headers.get("Host", "") in ALLOWED_HOSTS  # bloque le DNS rebinding
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False)
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                         "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, {"error": "host"})
+        url = urllib.parse.urlparse(self.path)
+        if url.path == "/":
+            try:
+                with open(HTML_PATH, encoding="utf-8") as f:
+                    html = f.read().replace("__TOKEN__", TOKEN)
+            except OSError:
+                return self._send(500, "dashboard.html manquant", "text/plain; charset=utf-8")
+            return self._send(200, html, "text/html; charset=utf-8")
+        if url.path == "/api/state":
+            return self._send(200, state())
+        if url.path == "/api/perf":
+            rng = urllib.parse.parse_qs(url.query).get("range", ["86400"])[0]
+            if not rng.isdigit():
+                return self._send(400, {"error": "range"})
+            return self._send(200, cached("perf" + rng, 20, lambda: perf(rng)))
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._host_ok():
+            return self._send(403, {"error": "host"})
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlparse(origin).netloc not in ALLOWED_HOSTS:
+            return self._send(403, {"error": "origin"})
+        if not secrets.compare_digest(self.headers.get("X-Secwatch-Token", ""), TOKEN):
+            return self._send(403, {"error": "token"})
+        m = re.fullmatch(r"/api/run/([a-z-]+)", self.path)
+        if not m or m.group(1) not in runnable_keys():
+            return self._send(404, {"error": "unknown check"})
+        if DEMO:
+            return self._send(200, {"started": m.group(1)})
+        ok, err = launch(m.group(1))
+        _cache.pop("tasks", None)
+        if not ok:
+            return self._send(409 if err == "déjà en cours" else 500, {"error": err or "refusé"})
+        return self._send(200, {"started": m.group(1)})
+
+
+def main():
+    srv = ThreadingHTTPServer((BIND, PORT), Handler)
+    srv.daemon_threads = True
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

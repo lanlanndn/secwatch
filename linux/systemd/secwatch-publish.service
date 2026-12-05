@@ -1,0 +1,11 @@
+[Unit]
+Description=secwatch : valeurs vers Netdata + rattrapage des contrôles manqués
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/secwatch/secwatch-report publish
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/secwatch
+PrivateTmp=yes
+NoNewPrivileges=yes

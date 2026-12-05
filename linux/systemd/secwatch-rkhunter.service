@@ -1,0 +1,21 @@
+[Unit]
+Description=secwatch : recherche de rootkits (rkhunter)
+OnFailure=secwatch-failure@%n.service
+
+# relances en cas d'échec : 3 nouvelles tentatives, puis alerte
+StartLimitIntervalSec=12h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/secwatch/secwatch-rkhunter
+LoadCredential=ntfy.env:/etc/secwatch/ntfy.env
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=2h
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+Restart=on-failure
+RestartMode=direct
+RestartSec=20min

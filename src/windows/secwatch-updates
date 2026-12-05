@@ -1,0 +1,78 @@
+#!/usr/bin/python3 -I
+"""Mises à jour de sécurité en attente (Windows Update), chaque matin — équivalent du contrôle CVE.
+
+Interroge l'agent Windows Update (API COM Microsoft.Update.Session) : mises à jour
+logicielles non installées et non masquées. Alerte une seule fois par mise à jour de
+gravité « Critical » ou « Important » (classement MSRC), et si aucune mise à jour n'a été
+installée depuis plus de 35 jours.
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import HOST, load_json, notify, save_json, state_dir, write_status  # noqa: E402
+from secwatch_win import as_list, guarded, ps_date, ps_json  # noqa: E402
+
+NAME = "updates"
+D = state_dir(NAME)
+STALE_DAYS = 35
+
+
+def search():
+    return as_list(ps_json(
+        "$s=New-Object -ComObject Microsoft.Update.Session; $r=$s.CreateUpdateSearcher().Search("
+        "\"IsInstalled=0 and IsHidden=0 and Type='Software'\"); "
+        "foreach($u in $r.Updates){ [pscustomobject]@{title=$u.Title; sev=[string]$u.MsrcSeverity; "
+        "kb=(@($u.KBArticleIDs) -join ','); security=((@($u.Categories | Where-Object { "
+        "$_.CategoryID -eq '0fa1201d-4330-4fa8-8ae9-b877473b6441' })).Count -gt 0); id=$u.Identity.UpdateID} }",
+        timeout=1800))
+
+
+def last_install():
+    """Date de la dernière installation réussie (historique Windows Update)."""
+    try:
+        rows = as_list(ps_json(
+            "$s=New-Object -ComObject Microsoft.Update.Session; $h=$s.CreateUpdateSearcher(); "
+            "$n=$h.GetTotalHistoryCount(); if($n -gt 0){ $h.QueryHistory(0,[Math]::Min($n,50)) | "
+            "Where-Object { $_.ResultCode -eq 2 -and $_.Operation -eq 1 } | Select-Object -First 1 Date }",
+            timeout=300))
+    except Exception:
+        return None
+    return ps_date(rows[0].get("Date")) if rows else None
+
+
+def main():
+    ups = search()
+    sec = [u for u in ups if u.get("security") or u.get("sev")]
+    high = [u for u in sec if u.get("sev") in ("Critical", "Important")]
+    seen_path = os.path.join(D, "notified.json")
+    seen = set(load_json(seen_path, []))
+    new = [u for u in high if u.get("id") not in seen]
+    last = last_install()
+    stale = last is not None and time.time() - last > STALE_DAYS * 86400
+
+    write_status(NAME, True,
+                 "%d mise(s) à jour de sécurité en attente, %d autre(s)" % (len(sec), len(ups) - len(sec)),
+                 {"cve_fixable": len(sec), "cve_high": len(high), "cve_unfixed": 0, "updates_pending": len(ups)},
+                 {"fixable": ["%s%s" % (u.get("title"), " [%s]" % u["sev"] if u.get("sev") else "") for u in sec],
+                  "last_install": last})
+
+    if new:
+        lines = ["🩹 secwatch/Windows Update — %s" % HOST,
+                 "%d mise(s) à jour de sécurité importante(s) en attente :" % len(new)]
+        for u in new[:15]:
+            lines.append("• %s (%s)" % (u.get("title", "?")[:140], u.get("sev")))
+        lines.append("")
+        lines.append("Action : Paramètres › Windows Update › Rechercher des mises à jour, puis redémarrer.")
+        if notify("\n".join(lines)):
+            seen.update(u.get("id") for u in new)
+    if stale and not load_json(os.path.join(D, "stale_notified.json"), False):
+        notify("⚠️ secwatch/Windows Update — %s\nAucune mise à jour installée depuis %d jours : "
+               "Windows Update est peut-être bloqué ou désactivé." % (HOST, (time.time() - last) // 86400))
+    save_json(os.path.join(D, "stale_notified.json"), bool(stale))
+    save_json(seen_path, sorted(seen & {u.get("id") for u in high}))
+
+
+if __name__ == "__main__":
+    guarded(NAME, main)

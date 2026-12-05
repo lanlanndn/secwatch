@@ -1,0 +1,10 @@
+[Unit]
+Description=secwatch : failles des paquets chaque matin
+
+[Timer]
+OnCalendar=*-*-* 09:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -I
+"""Ports en écoute, toutes les 10 min (Linux et Windows).
+
+Seuls les ports joignables depuis le réseau (adresse autre que loopback) déclenchent
+une alerte, la première fois qu'un couple (programme, port) apparaît. Les ports UDP
+éphémères sont regroupés par programme pour éviter le bruit.
+Les ports locaux (127.0.0.1, ::1) sont seulement comptés.
+"""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import (HOST, IS_WINDOWS, load_json, log, notify,  # noqa: E402
+                             save_json, state_dir, write_status)
+
+NAME = "ports"
+D = state_dir(NAME)
+KNOWN = os.path.join(D, "known.json")
+EPHEMERAL_UDP = 49152 if IS_WINDOWS else 32768
+
+
+def listeners_linux():
+    p = subprocess.run(["ss", "-H", "-tulpn"], capture_output=True, text=True, timeout=30)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip()[:200])
+    return parse_ss(p.stdout)
+
+
+def parse_ss(text):
+    out = []
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) < 5:
+            continue
+        proto, local = f[0], f[4]
+        proc = "?"
+        if len(f) >= 7 and 'users:(("' in f[6]:
+            proc = f[6].split('"')[1]
+        addr, _, port = local.rpartition(":")
+        addr = addr.split("%")[0].strip("[]")
+        out.append((proto, addr, int(port) if port.isdigit() else 0, proc))
+    return out
+
+
+def listeners_windows():
+    from secwatch_win import as_list, ps_json
+    rows = as_list(ps_json(
+        "$p=@{}; Get-Process | ForEach-Object { $p[[int]$_.Id]=$_.ProcessName }; "
+        "$t = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | ForEach-Object { "
+        "[pscustomobject]@{proto='tcp'; addr=$_.LocalAddress; port=[int]$_.LocalPort; proc=$p[[int]$_.OwningProcess]} }; "
+        "$u = Get-NetUDPEndpoint -ErrorAction SilentlyContinue | ForEach-Object { "
+        "[pscustomobject]@{proto='udp'; addr=$_.LocalAddress; port=[int]$_.LocalPort; proc=$p[[int]$_.OwningProcess]} }; "
+        "@($t) + @($u)", timeout=120))
+    return [(r.get("proto", "?"), str(r.get("addr", "")), int(r.get("port") or 0), r.get("proc") or "?")
+            for r in rows if r]
+
+
+def is_local(addr):
+    return addr.startswith("127.") or addr == "::1"
+
+
+def analyze(socks):
+    exposed, local = {}, 0
+    for proto, addr, port, proc in socks:
+        if is_local(addr):
+            local += 1
+            continue
+        scope = "toutes interfaces" if addr in ("0.0.0.0", "*", "::") else addr
+        if proto.startswith("udp") and port >= EPHEMERAL_UDP:
+            key = "%s|%s|éphémère" % (proto, proc)
+            label = "%s %s (ports UDP aléatoires)" % (proc, proto.upper())
+        else:
+            key = "%s|%s|%d" % (proto, proc, port)
+            label = "%s %s/%d sur %s" % (proc, proto.upper(), port, scope)
+        exposed.setdefault(key, label)
+    return exposed, local
+
+
+def main():
+    try:
+        socks = listeners_windows() if IS_WINDOWS else listeners_linux()
+    except Exception as e:
+        log("ports: %s" % e)
+        write_status(NAME, False, "lecture des ports impossible", {})
+        sys.exit(1)
+
+    exposed, local = analyze(socks)
+    first = not os.path.exists(KNOWN)
+    known = set(load_json(KNOWN, []))
+    new = sorted(k for k in exposed if k not in known)
+    write_status(NAME, True, "%d port(s) exposé(s), %d local(aux)" % (len(exposed), local),
+                 {"ports_exposed": len(exposed), "ports_local": local, "ports_new": len(new)},
+                 {"exposed": sorted(exposed.values())})
+    if not new:
+        return
+    if first:
+        lines = ["🌐 secwatch/ports — %s" % HOST,
+                 "Référence : %d service(s) joignable(s) depuis le réseau :" % len(exposed)]
+        lines += ["• " + exposed[k] for k in sorted(exposed)]
+        lines.append("")
+        lines.append("Vous serez prévenu à chaque nouveau port ouvert sur le réseau.")
+    else:
+        lines = ["🌐 secwatch/ports — %s" % HOST,
+                 "🔴 Nouveau service joignable depuis le réseau :"]
+        lines += ["• " + exposed[k] for k in new]
+        lines.append("")
+        lines.append("Si ce n'est pas vous (nouvelle appli, serveur lancé), vérifiez : "
+                     + ("Get-NetTCPConnection -State Listen" if IS_WINDOWS else "sudo ss -tulpn"))
+    if notify("\n".join(lines), silent=first):
+        save_json(KNOWN, sorted(known | set(new)))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,161 @@
+#!/usr/bin/python3 -I
+"""Vulnérabilités connues des paquets installés, quotidien.
+
+Moteur choisi selon la distribution :
+  - Arch / Manjaro / EndeavourOS : arch-audit
+  - Debian / Ubuntu / Mint       : debsecan
+  - Fedora / RHEL / Alma / Rocky : dnf updateinfo --security
+Alerte ntfy seulement pour les paquets qui ont un correctif disponible
+(action possible : mettre à jour) et qui n'ont pas déjà été signalés.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import HOST, load_json, log, notify, save_json, state_dir, write_status  # noqa: E402
+
+NAME = "cve"
+D = state_dir(NAME)
+
+
+def os_release():
+    d = {}
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                d[k] = v.strip('"')
+    except OSError:
+        pass
+    return d
+
+
+# Chaque moteur renvoie (toutes, corrigeables) : listes de [paquet, gravité, version corrigée, "CVE,…"]
+
+def arch_audit():
+    def run(upgradable):
+        cmd = ["arch-audit", "-C", "never", "-f", "%n|%s|%v|%c"]
+        if upgradable:
+            cmd.insert(1, "-u")
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if p.returncode not in (0, 1):
+            raise RuntimeError(p.stderr.strip()[:300])
+        return [l.split("|", 3) for l in p.stdout.splitlines() if l.count("|") >= 3]
+    return run(False), run(True), "yay -Syu (ou pacman -Syu)"
+
+
+def parse_debsecan(text):
+    pkgs = {}
+    for line in text.splitlines():
+        m = re.match(r"^(CVE-\d+-\d+|TEMP-\S+)\s+(\S+)\s*\((.*)\)\s*$", line.strip())
+        if not m:
+            continue
+        cve, pkg, flags = m.groups()
+        e = pkgs.setdefault(pkg, {"cves": [], "fixed": False, "high": False})
+        e["cves"].append(cve)
+        e["fixed"] |= "fixed" in flags
+        e["high"] |= "high urgency" in flags
+    allv = [[p, "High" if e["high"] else "Medium", "", ",".join(e["cves"])] for p, e in sorted(pkgs.items())]
+    fix = [r for r in allv if pkgs[r[0]]["fixed"]]
+    return allv, fix
+
+
+def debsecan():
+    cmd = ["debsecan", "--format", "summary"]
+    suite = os_release().get("VERSION_CODENAME")
+    if suite and os_release().get("ID") == "debian":
+        cmd += ["--suite", suite]   # sans suite, debsecan ne sait pas ce qui est corrigé
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip()[:300])
+    allv, fix = parse_debsecan(p.stdout)
+    return allv, fix, "sudo apt update && sudo apt upgrade"
+
+
+SEV = ("Critical", "Important", "Moderate", "Low")
+
+
+def parse_dnf(text):
+    pkgs = {}
+    for line in text.splitlines():
+        toks = line.split()
+        if len(toks) < 3:
+            continue
+        sev = next((s for t in toks for s in SEV if t.startswith(s)), None)
+        nevra = next((t for t in reversed(toks) if re.match(r".+-[^-]+-[^-]+\.(x86_64|aarch64|noarch|i686|armv7hl|ppc64le|s390x)$", t)), None)
+        if not nevra or (not sev and "sec" not in line.lower()):
+            continue
+        name = re.sub(r"-[^-]+-[^-]+$", "", nevra)
+        e = pkgs.setdefault(name, {"sev": sev or "Moderate", "ver": nevra[len(name) + 1:], "adv": set()})
+        e["adv"].add(toks[0])
+        if sev and SEV.index(sev) < SEV.index(e["sev"]):
+            e["sev"] = sev
+    rows = [[n, {"Critical": "Critical", "Important": "High"}.get(e["sev"], e["sev"]), e["ver"],
+             ",".join(sorted(e["adv"]))] for n, e in sorted(pkgs.items())]
+    return rows, rows
+
+
+def dnf():
+    p = subprocess.run(["dnf", "-q", "updateinfo", "list", "--security", "--available"],
+                       capture_output=True, text=True, timeout=600)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip()[:300])
+    allv, fix = parse_dnf(p.stdout)
+    return allv, fix, "sudo dnf upgrade --security"
+
+
+def engine():
+    if shutil.which("arch-audit"):
+        return arch_audit
+    if shutil.which("debsecan"):
+        return debsecan
+    if shutil.which("dnf"):
+        return dnf
+    return None
+
+
+def main():
+    eng = engine()
+    if not eng:
+        write_status(NAME, False, "aucun outil (arch-audit, debsecan ou dnf) trouvé", {})
+        log("aucun moteur CVE disponible pour cette distribution")
+        sys.exit(1)
+    try:
+        allv, fix, action = eng()
+    except Exception as e:  # réseau coupé, tracker indisponible…
+        log("%s: %s" % (eng.__name__, e))
+        write_status(NAME, False, "source des failles injoignable", {})
+        sys.exit(1)
+
+    high = [r for r in allv if r[1].split()[0] in ("High", "Critical")]
+    seen_path = os.path.join(D, "notified.json")
+    seen = set(load_json(seen_path, []))
+    new = [r for r in fix if "%s %s" % (r[0], r[2]) not in seen]
+
+    write_status(NAME, True,
+                 "%d corrigeable(s), %d sans correctif amont" % (len(fix), len(allv) - len(fix)),
+                 {"cve_fixable": len(fix), "cve_unfixed": len(allv) - len(fix), "cve_high": len(high)},
+                 {"fixable": [r[0] for r in fix], "engine": eng.__name__.replace("_", "-")})
+
+    if new:
+        lines = ["🩹 secwatch/CVE — %s" % HOST,
+                 "%d paquet(s) vulnérable(s) avec correctif disponible :" % len(new)]
+        for name, sev, ver, cves in new[:20]:
+            ncve = len([c for c in cves.split(",") if c.strip()])
+            lines.append("• %s → %s (%s, %d avis)" % (name, ver or "?", sev, ncve))
+        if len(new) > 20:
+            lines.append("… +%d autres" % (len(new) - 20))
+        lines.append("")
+        lines.append("Action : mettre à jour (%s)." % action)
+        if notify("\n".join(lines)):
+            seen.update("%s %s" % (r[0], r[2]) for r in new)
+    # oublie les paquets corrigés depuis, pour réalerter s'ils redeviennent vulnérables
+    current = {"%s %s" % (r[0], r[2]) for r in fix}
+    save_json(seen_path, sorted(seen & current))
+
+
+if __name__ == "__main__":
+    main()
