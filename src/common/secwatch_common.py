@@ -51,6 +51,7 @@ _DEFAULTS = {
     "antivirus": {"folders": "Downloads, Desktop, Documents", "max_size_mb": "500"},
     "integrity": {"explained_by_unit": ""},
     "dashboard": {"port": "19990"},
+    "network": {"interface": "auto", "ignore_domains": "", "dns_allowed": ""},
     "netdata": {"url": "http://127.0.0.1:19999"},
 }
 
@@ -131,6 +132,9 @@ else:
         "journal": {"label": "Veille du journal", "tool": "journald · en continu",
                     "period": 3600, "unit": None, "grace": None,
                     "state": "/var/lib/secwatch-journal"},
+        "net": {"label": "Analyse du réseau", "tool": "tshark · en continu",
+                "period": 3600, "unit": None, "grace": None,
+                "state": "/var/lib/secwatch-net"},
     }
 
 

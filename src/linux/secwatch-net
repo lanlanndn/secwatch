@@ -1,0 +1,673 @@
+#!/usr/bin/python3 -I
+"""Analyse du réseau en continu (Linux), à partir des métadonnées des paquets (tshark).
+
+Gardé : noms DNS demandés, adresses et ports, nom TLS (SNI), volumes par protocole,
+couples IP / MAC du réseau local. Jamais le contenu des échanges : les paquets passent
+de dumpcap à tshark par un tube, en mémoire, et seules ces métadonnées sont enregistrées.
+Les captures complètes .pcapng (pour Wireshark) ne sont faites que sur demande.
+
+Alertes (une fois par nouveauté, 10 messages/heure au plus) :
+  🔴 adresse MAC de la passerelle qui change pendant une connexion (usurpation ARP)
+  🔴 domaine au nom aléatoire (DGA) ou tunnel DNS
+  🟠 identifiants envoyés en clair (HTTP Basic, FTP, POP3, Telnet)
+  🟠 requêtes DNS vers un résolveur qui n'est pas celui du système
+
+  secwatch-net                 veille continue (service secwatch-net)
+  secwatch-net capture 60      capture complète pour Wireshark (30, 60 ou 300 s)
+"""
+import collections
+import math
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from secwatch_common import (HOST, config, gauge, load_json, log, notify,  # noqa: E402
+                             save_json, state_dir)
+
+NAME = "net"
+WINDOW = 60                     # s : regroupement des alertes
+MAX_PER_HOUR = 10
+BUCKET = 600                    # s : pas des volumes par protocole
+KEEP = 7 * 86400                # historique des volumes
+DAY = 86400
+RESTART_EVERY = 1800            # s : tshark accumule de l'état, on le relance régulièrement
+CAPTURE_DURATIONS = (30, 60, 300)
+CAPTURE_KEEP_DAYS = 7
+CAPTURE_MAX_FILES = 10
+CAPTURE_MAX_KB = 200_000        # 200 Mo par capture au plus
+
+CATS = ("chiffre", "quic", "dns", "clair", "autre")
+ENCRYPTED = {"tls", "ssh", "wg", "esp", "openvpn", "dtls", "ipsec", "isakmp"}
+CLEAR = {"http": "HTTP", "ftp": "FTP", "ftp-data": "FTP", "telnet": "Telnet",
+         "pop": "POP3", "imap": "IMAP", "smtp": "SMTP"}
+LOCAL_SUFFIXES = (".local", ".lan", ".home", ".arpa", ".internal", ".localdomain", ".localhost")
+
+FIELDS = [
+    "frame.time_epoch", "frame.len", "frame.protocols",
+    "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
+    "tcp.srcport", "tcp.dstport", "udp.srcport", "udp.dstport",
+    "dns.flags.response", "dns.qry.name", "dns.a", "dns.aaaa",
+    "tls.handshake.extensions_server_name", "http.host", "http.authorization",
+    "ftp.request.command", "pop.request.command",
+    "arp.opcode", "arp.src.hw_mac", "arp.src.proto_ipv4",
+]
+
+
+# ------------------------------------------------------------- analyse ---
+
+def parse_line(line, fields):
+    """Ligne tshark (-T fields, séparateur tabulation) -> dict ; première valeur de chaque champ."""
+    vals = line.rstrip("\n").split("\t")
+    p = {}
+    for name, v in zip(fields, vals):
+        if v:
+            p[name] = v
+            if name in ("dns.a", "dns.aaaa"):
+                p[name] = v.split(",")
+            elif name != "frame.protocols":
+                p[name] = v.split(",")[0]
+    return p
+
+
+def category(protos):
+    s = set(protos.split(":"))
+    if "quic" in s:
+        return "quic"
+    if s & ENCRYPTED:
+        return "chiffre"
+    if "dns" in s or "mdns" in s:
+        return "dns"
+    if s & set(CLEAR):
+        return "clair"
+    return "autre"
+
+
+def clear_label(protos):
+    for x in protos.split(":"):
+        if x in CLEAR:
+            return CLEAR[x]
+    return "?"
+
+
+def registrable(name):
+    """Domaine enregistrable approximatif : exemple.co.uk, exemple.com."""
+    labels = name.split(".")
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in (
+            "co", "com", "net", "org", "gov", "ac", "edu", "gouv", "asso", "ne", "or"):
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def entropy(s):
+    n = len(s)
+    if not n:
+        return 0.0
+    return -sum(c / n * math.log2(c / n) for c in collections.Counter(s).values())
+
+
+def looks_random(label):
+    """Nom généré par un algorithme (DGA) : au moins 4 indices sur 5."""
+    if len(label) < 10 or "-" in label:
+        return False
+    letters = [c for c in label if c.isalpha()]
+    vowels = sum(c in "aeiouy" for c in letters)
+    run = best = 0
+    for c in label:
+        run = 0 if c in "aeiouy" else run + 1
+        best = max(best, run)
+    score = (sum(c.isdigit() for c in label) >= 3) + (best >= 5) + \
+        (vowels / max(1, len(letters)) < 0.25) + (entropy(label) >= 3.6) + (len(label) >= 12)
+    return score >= 4
+
+
+def tunnel_like(name):
+    """Sous-domaine long et aléatoire : données cachées dans des requêtes DNS."""
+    sub = name[:-len(registrable(name))].rstrip(".").replace(".", "")
+    return len(sub) >= 40 and entropy(sub) >= 3.8
+
+
+def ignored_name(name, ignore):
+    if "." not in name or name.endswith(LOCAL_SUFFIXES) or name.replace(".", "").isdigit():
+        return True
+    return any(name == d or name.endswith("." + d) for d in ignore)
+
+
+def human_bytes(b):
+    for unit in ("o", "Ko", "Mo", "Go"):
+        if b < 1024 or unit == "Go":
+            return (("%.1f %s" % (b, unit)).replace(".", ",") if unit in ("Mo", "Go") and b < 10
+                    else "%d %s" % (b, unit))
+        b /= 1024
+    return "?"
+
+
+class Analyzer:
+    """Tout l'état de l'analyse ; aucune dépendance au système (testable)."""
+
+    def __init__(self, saved=None, known=None, ignore=()):
+        s = saved or {}
+        self.started = s.get("started") or int(time.time())
+        self.buckets = {int(k): v for k, v in (s.get("_buckets") or {}).items()}
+        self.domains = s.get("_domains") or {}          # nom -> [nombre, premier, dernier] (24 h)
+        self.known = known if known is not None else {}  # nom -> première fois vu (toujours)
+        self.flags = s.get("_flags") or {}              # nom enregistrable -> "aléatoire" | "tunnel DNS"
+        self.tunnel = collections.Counter(s.get("_tunnel") or {})
+        self.clear = s.get("_clear") or {}              # "label|dest" -> [label, dest, octets, dernier]
+        self.dest = s.get("_dest") or {}                # jour -> {nom: [octets, catégorie]}
+        self.attention = collections.deque(s.get("attention") or [], maxlen=40)
+        self.alerted = set(s.get("_alerted") or [])
+        self.gw_known = s.get("_gw_known") or {}        # ip passerelle -> {mac: première fois}
+        self.ignore = tuple(ignore)
+        self.ipname = collections.OrderedDict()
+        self.flows = collections.OrderedDict()          # "ip|port distant|port local" -> (catégorie, libellé)
+        self.pending = []                               # (sévérité, texte)
+        self.local_ips, self.resolvers = set(), set()
+        self.gw_ip = self.gw_mac = None
+        self.claims, self.devices, self.conflicts = {}, set(), set()
+        self.resolvers_refresh = None                   # fonction pour relire les résolveurs
+
+    # -- contexte réseau ----------------------------------------------------
+    def set_network(self, local_ips, resolvers, gw_ip, gw_mac=None):
+        self.local_ips, self.resolvers = set(local_ips), set(resolvers)
+        if gw_ip != self.gw_ip:                         # nouvelle connexion : nouvelle référence
+            self.gw_ip, self.gw_mac = gw_ip, None
+            self.claims, self.devices, self.conflicts = {}, set(), set()
+            if gw_ip and gw_mac:
+                self._learn_gw(gw_mac, time.time())
+
+    def _learn_gw(self, mac, ts):
+        self.gw_mac = mac
+        self.gw_known.setdefault(self.gw_ip, {}).setdefault(mac, int(ts))
+
+    # -- événements -----------------------------------------------------------
+    def _event(self, key, sev, level, text, ts):
+        if key in self.alerted:
+            return
+        self.alerted.add(key)
+        self.attention.appendleft([int(ts), level, text])
+        if sev:
+            self.pending.append((ts, sev, text))
+
+    def _name_of(self, ip):
+        return self.ipname.get(ip) or ip
+
+    def _remember(self, ip, name):
+        self.ipname[ip] = name
+        self.ipname.move_to_end(ip)
+        while len(self.ipname) > 50_000:
+            self.ipname.popitem(last=False)
+
+    # -- un paquet ------------------------------------------------------------
+    def packet(self, p):
+        try:
+            ts = float(p.get("frame.time_epoch", 0)) or time.time()
+        except ValueError:
+            ts = time.time()
+        size = int(p.get("frame.len", "0") or 0)
+        protos = p.get("frame.protocols", "")
+        cat = category(protos)
+        label = clear_label(protos) if cat == "clair" else None
+
+        src = p.get("ip.src") or p.get("ipv6.src")
+        dst = p.get("ip.dst") or p.get("ipv6.dst")
+        if src and dst:
+            out = src in self.local_ips
+            remote = dst if out else src
+            sport = p.get("tcp.srcport") or p.get("udp.srcport") or ""
+            dport = p.get("tcp.dstport") or p.get("udp.dstport") or ""
+            rport = dport if out else sport
+            # segments intermédiaires (ACK, morceaux réassemblés) : catégorie du flux
+            flow = "%s|%s|%s" % (remote, rport, dport if not out else sport)
+            if cat == "autre" and flow in self.flows:
+                cat, label = self.flows[flow]
+            elif cat in ("chiffre", "quic", "clair"):
+                self.flows[flow] = (cat, label)
+                self.flows.move_to_end(flow)
+                while len(self.flows) > 20_000:
+                    self.flows.popitem(last=False)
+
+        b = int(ts // BUCKET * BUCKET)
+        row = self.buckets.setdefault(b, [0] * (len(CATS) + 1))
+        row[CATS.index(cat)] += size
+        row[-1] += 1
+
+        if "arp.src.proto_ipv4" in p:
+            self._arp(ts, p["arp.src.proto_ipv4"], p.get("arp.src.hw_mac", "").lower())
+            return
+        if not src or not dst:
+            return
+
+        if "dns.qry.name" in p:
+            self._dns(ts, p, out, dst, sport, dport)
+        sni = p.get("tls.handshake.extensions_server_name")
+        if sni and out:
+            self._remember(dst, sni.lower())
+        host = p.get("http.host")
+        if host and out:
+            self._remember(dst, host.split(":")[0].lower())
+
+        name = self._name_of(remote)
+        disp = registrable(name) if not name.replace(".", "").isdigit() and ":" not in name else name
+        day = time.strftime("%Y-%m-%d", time.localtime(ts))
+        d = self.dest.setdefault(day, {}).setdefault(disp, [0, cat])
+        d[0] += size
+        if cat in ("chiffre", "quic", "clair") or d[1] == "autre":
+            d[1] = cat if cat != "clair" else label
+
+        if cat == "clair":
+            target = "%s:%s" % (name, rport) if rport else name
+            c = self.clear.setdefault("%s|%s" % (label, target), [label, target, 0, 0])
+            c[2] += size
+            c[3] = int(ts)
+            if out:
+                self._cleartext_secrets(ts, p, label, target, protos)
+
+    def _cleartext_secrets(self, ts, p, label, target, protos):
+        what = None
+        if p.get("http.authorization"):
+            what = "Identifiants HTTP envoyés en clair vers %s"
+        elif (p.get("ftp.request.command") or "").upper() == "PASS":
+            what = "Mot de passe FTP envoyé en clair vers %s"
+        elif (p.get("pop.request.command") or "").upper() == "PASS":
+            what = "Mot de passe POP3 envoyé en clair vers %s"
+        elif "telnet" in protos.split(":"):
+            what = "Session Telnet vers %s : mot de passe et commandes lisibles sur le réseau"
+        if what:
+            self._event("cred|%s|%s" % (what.split()[0], target), "🟠", "haute", what % target, ts)
+
+    def _dns(self, ts, p, out, dst, sport, dport):
+        name = p["dns.qry.name"].lower().rstrip(".")
+        response = p.get("dns.flags.response", "0") in ("1", "True", "true")
+        if response:
+            for ip in (p.get("dns.a") or []) + (p.get("dns.aaaa") or []):
+                if ip and ip not in self.ipname:
+                    self._remember(ip, name)
+            return
+        if not out:
+            return
+        if dport == "53" and dst not in self.resolvers and dst not in self.local_ips:
+            if self.resolvers_refresh:
+                self.resolvers = set(self.resolvers_refresh())
+            if dst not in self.resolvers:
+                self._event("resolver|" + dst, "🟠", "haute",
+                            "Requêtes DNS vers un résolveur non configuré : %s (un programme contourne le DNS du système)" % dst, ts)
+        if ignored_name(name, self.ignore):
+            return
+        d = self.domains.get(name)
+        if d:
+            d[0] += 1
+            d[2] = int(ts)
+        else:
+            self.domains[name] = [1, int(ts), int(ts)]
+        self.known.setdefault(name, int(ts))
+        reg = registrable(name)
+        sld = reg.split(".")[0]
+        if looks_random(sld):
+            self.flags[reg] = "aléatoire"
+            self._event("dga|" + reg, "🔴", "urgent",
+                        "Domaine au nom aléatoire interrogé : %s (typique d'un logiciel malveillant qui cherche son serveur)" % reg, ts)
+        elif tunnel_like(name):
+            self.tunnel[reg] += 1
+            if self.tunnel[reg] >= 20:
+                self.flags[reg] = "tunnel DNS"
+                self._event("tunnel|" + reg, "🔴", "urgent",
+                            "Possible tunnel DNS vers %s : %d requêtes aux sous-domaines longs et aléatoires" % (reg, self.tunnel[reg]), ts)
+
+    def _arp(self, ts, ip, mac):
+        if not mac or ip in self.local_ips or ip in ("0.0.0.0", ""):
+            return
+        self.devices.add(ip)
+        claims = self.claims.setdefault(ip, {})
+        claims[mac] = ts
+        for m, t in list(claims.items()):
+            if ts - t > 600:
+                del claims[m]
+        if len(claims) > 1:
+            self.conflicts.add(ip)
+        if ip != self.gw_ip:
+            return
+        if self.gw_mac is None:
+            self._learn_gw(mac, ts)
+        elif mac != self.gw_mac:
+            self._event("arp|%s|%s|%s" % (ip, self.gw_mac, mac), "🔴", "urgent",
+                        "Usurpation ARP probable : la passerelle %s répond avec l'adresse MAC %s au lieu de %s "
+                        "(quelqu'un sur ce réseau peut intercepter votre trafic)" % (ip, mac, self.gw_mac), ts)
+
+    # -- entretien et état -----------------------------------------------------
+    def prune(self, now=None):
+        now = now or time.time()
+        for k in [k for k in self.buckets if k < now - KEEP]:
+            del self.buckets[k]
+        for n in [n for n, d in self.domains.items() if d[2] < now - DAY]:
+            del self.domains[n]
+        for k in [k for k, c in self.clear.items() if c[3] < now - DAY]:
+            del self.clear[k]
+        for day in sorted(self.dest)[:-2]:
+            del self.dest[day]
+        for day, names in self.dest.items():
+            if len(names) > 3000:
+                keep = sorted(names.items(), key=lambda x: -x[1][0])[:1500]
+                self.dest[day] = dict(keep)
+        if len(self.known) > 200_000:
+            for n, _ in sorted(self.known.items(), key=lambda x: x[1])[:50_000]:
+                del self.known[n]
+
+    def totals(self, now, span=DAY):
+        tot = [0] * (len(CATS) + 1)
+        for k, row in self.buckets.items():
+            if k >= now - span:
+                for i, v in enumerate(row):
+                    tot[i] += v
+        return tot
+
+    def top_dest(self, now, n=15):
+        agg = {}
+        for day, names in self.dest.items():
+            if time.mktime(time.strptime(day, "%Y-%m-%d")) < now - 2 * DAY:
+                continue
+            for name, (b, cat) in names.items():
+                a = agg.setdefault(name, [0, cat])
+                a[0] += b
+                if cat != "autre":
+                    a[1] = cat
+        labels = {"chiffre": "TLS", "quic": "QUIC", "dns": "DNS", "autre": "autre"}
+        rows = sorted(agg.items(), key=lambda x: -x[1][0])[:n]
+        return [[name, labels.get(cat, cat), b] for name, (b, cat) in rows]
+
+    def status(self, now=None, extra=None):
+        now = now or time.time()
+        self.prune(now)
+        tot = self.totals(now)
+        total_bytes = sum(tot[:-1])
+        enc = tot[0] + tot[1]
+        new = sorted(((n, d[0], self.known.get(n, d[1])) for n, d in self.domains.items()
+                      if self.known.get(n, d[1]) >= now - DAY), key=lambda x: -x[2])
+        flagged = [[n, c, f, self.flags.get(registrable(n), "")] for n, c, f in new]
+        flagged.sort(key=lambda r: (r[3] == "", -r[2]))
+        suspects = {registrable(n) for n in self.domains if registrable(n) in self.flags}
+        clear = sorted(self.clear.values(), key=lambda c: -c[3])[:20]
+        learning = now - self.started < DAY
+        gw_since = (self.gw_known.get(self.gw_ip) or {}).get(self.gw_mac) if self.gw_mac else None
+        arp_alert = any(a[1] == "urgent" and "ARP" in a[2] and a[0] >= now - DAY for a in self.attention)
+        metrics = {"net_bytes_24h": total_bytes, "net_domains_24h": len(self.domains),
+                   "net_domains_new_24h": len(new), "net_clear_24h": len(self.clear),
+                   "net_suspect_24h": len(suspects), "net_arp_conflicts": len(self.conflicts)}
+        parts = ["24 h : %s analysés" % human_bytes(total_bytes),
+                 "%d domaine(s)%s" % (len(self.domains), "" if learning else " dont %d nouveau(x)" % len(new))]
+        if self.clear:
+            parts.append("%d flux en clair" % len(self.clear))
+        if suspects:
+            parts.append("%d domaine(s) suspect(s)" % len(suspects))
+        if arp_alert:
+            parts.append("usurpation ARP signalée")
+        st = {"name": NAME, "last_run": int(now), "ok": True, "summary": ", ".join(parts), "metrics": metrics,
+              "started": self.started, "learning": learning,
+              "totals": {"bytes": total_bytes, "pkts": tot[-1], "enc_pct": round(100 * enc / total_bytes) if total_bytes else None},
+              "buckets": [[k] + v for k, v in sorted(self.buckets.items())],
+              "cats": list(CATS), "attention": list(self.attention)[:30],
+              "clear": clear, "domains_24h": len(self.domains), "new_count": len(new),
+              "new_domains": flagged[:200], "suspects": sorted(suspects),
+              "dest": self.top_dest(now),
+              "lan": {"gateway": self.gw_ip, "gw_mac": self.gw_mac, "gw_since": gw_since,
+                      "devices": len(self.devices), "conflicts": sorted(self.conflicts)[:20],
+                      "resolvers": sorted(self.resolvers)},
+              # état interne (relu au redémarrage, ignoré par le tableau de bord)
+              "_buckets": {str(k): v for k, v in self.buckets.items()}, "_domains": self.domains,
+              "_flags": self.flags, "_tunnel": dict(self.tunnel), "_clear": self.clear, "_dest": self.dest,
+              "_alerted": sorted(self.alerted), "_gw_known": self.gw_known}
+        if extra:
+            st.update(extra)
+        return st, metrics
+
+    def take_alerts(self):
+        out, self.pending = self.pending, []
+        return out
+
+
+# ------------------------------------------------------------- système ---
+
+def default_route(text=None):
+    """(interface, passerelle IPv4) de la route par défaut de plus petite métrique."""
+    if text is None:
+        try:
+            with open("/proc/net/route") as f:
+                text = f.read()
+        except OSError:
+            return None, None
+    best = None
+    for line in text.splitlines()[1:]:
+        f = line.split()
+        if len(f) < 8 or f[1] != "00000000" or not int(f[3], 16) & 2:
+            continue
+        gw = ".".join(str(b) for b in reversed(bytes.fromhex(f[2])))
+        if best is None or int(f[6]) < best[2]:
+            best = (f[0], gw, int(f[6]))
+    return (best[0], best[1]) if best else (None, None)
+
+
+def arp_cache(ip, text=None):
+    if text is None:
+        try:
+            with open("/proc/net/arp") as f:
+                text = f.read()
+        except OSError:
+            return None
+    for line in text.splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 4 and f[0] == ip and f[3] != "00:00:00:00:00:00":
+            return f[3].lower()
+    return None
+
+
+def local_ips():
+    out = set()
+    try:
+        r = subprocess.run(["ip", "-o", "addr"], capture_output=True, text=True, timeout=10)
+        for line in r.stdout.splitlines():
+            f = line.split()
+            if len(f) >= 4 and f[2] in ("inet", "inet6"):
+                out.add(f[3].split("/")[0])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
+def resolvers():
+    out = set()
+    for p in ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"):
+        try:
+            with open(p) as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0] == "nameserver":
+                        out.add(parts[1].split("%")[0])
+        except OSError:
+            continue
+    out |= {x.strip() for x in config().get("network", "dns_allowed").split(",") if x.strip()}
+    return out
+
+
+def pick_iface():
+    want = config().get("network", "interface").strip()
+    iface, gw = default_route()
+    if want and want != "auto":
+        return want, gw if iface == want else None
+    return iface, gw
+
+
+def valid_fields():
+    try:
+        r = subprocess.run(["tshark", "-G", "fields"], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    have = {line.split("\t")[2] for line in r.stdout.splitlines() if line.startswith("F\t") and line.count("\t") >= 2}
+    return [f for f in FIELDS if f in have] if have else None
+
+
+def start_pipeline(iface, fields):
+    dc = subprocess.Popen(["dumpcap", "-i", iface, "-q", "-w", "-"], stdout=subprocess.PIPE)
+    cmd = ["tshark", "-r", "-", "-l", "-n", "-T", "fields", "-E", "separator=/t",
+           "-E", "occurrence=a", "-E", "aggregator=,", "-E", "quote=n"]
+    for f in fields:
+        cmd += ["-e", f]
+    ts = subprocess.Popen(cmd, stdin=dc.stdout, stdout=subprocess.PIPE, bufsize=0)
+    dc.stdout.close()
+    return dc, ts
+
+
+def stop_pipeline(procs):
+    for p in procs or ():
+        if p.poll() is None:
+            p.terminate()
+    for p in procs or ():
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+
+def flush_alerts(an, sent):
+    items = an.take_alerts()
+    if not items:
+        return
+    now = time.time()
+    while sent and sent[0] < now - 3600:
+        sent.popleft()
+    if len(sent) >= MAX_PER_HOUR:
+        log("net: %d alerte(s) non envoyée(s) (limite horaire), visibles dans le tableau de bord" % len(items))
+        return
+    lines = ["🌐 secwatch/réseau — %s" % HOST]
+    lines += ["%s %s" % (sev, text) for _, sev, text in items]
+    lines += ["", "Détails : tableau de bord › Réseau"]
+    if notify("\n".join(lines)):
+        sent.append(now)
+
+
+def prune_captures(d):
+    files = sorted(f for f in os.listdir(d) if f.endswith(".pcapng")) if os.path.isdir(d) else []
+    now = time.time()
+    for i, f in enumerate(files):
+        p = os.path.join(d, f)
+        try:
+            if now - os.path.getmtime(p) > CAPTURE_KEEP_DAYS * DAY or i < len(files) - CAPTURE_MAX_FILES:
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def capture(seconds):
+    if seconds not in CAPTURE_DURATIONS:
+        log("durée refusée : %s (autorisées : %s)" % (seconds, CAPTURE_DURATIONS))
+        sys.exit(2)
+    iface, _ = pick_iface()
+    if not iface:
+        log("aucune interface réseau active")
+        sys.exit(1)
+    d = os.path.join(state_dir(NAME), "captures")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    path = os.path.join(d, "%s_%ds.pcapng" % (time.strftime("%Y-%m-%d_%H%M%S"), seconds))
+    old = os.umask(0o077)
+    try:
+        r = subprocess.run(["dumpcap", "-i", iface, "-q", "-a", "duration:%d" % seconds,
+                            "-a", "filesize:%d" % CAPTURE_MAX_KB, "-w", path], timeout=seconds + 120)
+    finally:
+        os.umask(old)
+    prune_captures(d)
+    if r.returncode != 0:
+        log("dumpcap a échoué (code %d)" % r.returncode)
+        sys.exit(1)
+    log("capture enregistrée : %s" % os.path.basename(path))
+
+
+def main():
+    D = state_dir(NAME)
+    STATUS = os.path.join(D, "status.json")
+    KNOWN = os.path.join(D, "known_domains.json")
+    cfg = config()
+    ignore = [x.strip().lower() for x in cfg.get("network", "ignore_domains").split(",") if x.strip()]
+    an = Analyzer(load_json(STATUS, {}), load_json(KNOWN, {}), ignore)
+    an.resolvers_refresh = resolvers
+
+    def save(extra=None, ok=True):
+        st, metrics = an.status(extra=extra)
+        if not ok:
+            st["ok"] = False
+        save_json(STATUS, st)
+        gauge(metrics)
+
+    def on_term(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, on_term)
+
+    fields = valid_fields()
+    if not fields:
+        save({"summary": "tshark introuvable : installez wireshark-cli (Arch, Fedora) ou tshark (Debian)"}, ok=False)
+        log("tshark introuvable")
+        sys.exit(1)
+
+    procs, iface, started_at, buf = None, None, 0, b""
+    sent = collections.deque()
+    last_tick = last_known = 0
+    try:
+        while True:
+            now = time.time()
+            if now - last_tick >= 60 or procs is None:
+                new_iface, gw = pick_iface()
+                an.set_network(local_ips(), resolvers(), gw, arp_cache(gw) if gw else None)
+                if new_iface != iface or (procs and now - started_at > RESTART_EVERY):
+                    stop_pipeline(procs)
+                    procs, iface, buf = None, new_iface, b""
+                if procs is None and iface:
+                    procs, started_at = start_pipeline(iface, fields), now
+                flush_alerts(an, sent)
+                if iface:
+                    save({"iface": iface})
+                else:
+                    save({"iface": None, "summary": "pas de connexion réseau"})
+                if now - last_known > 600:
+                    save_json(KNOWN, an.known)
+                    prune_captures(os.path.join(D, "captures"))
+                    last_known = now
+                last_tick = now
+            if procs is None:
+                time.sleep(5)
+                continue
+            if procs[1].poll() is not None or procs[0].poll() is not None:
+                log("net: capture arrêtée (dumpcap %s, tshark %s), relance dans 30 s"
+                    % (procs[0].poll(), procs[1].poll()))
+                stop_pipeline(procs)
+                procs = None
+                save({"iface": iface, "summary": "capture interrompue, relance en cours"}, ok=False)
+                time.sleep(30)
+                continue
+            fd = procs[1].stdout.fileno()
+            ready, _, _ = select.select([fd], [], [], 1.0)
+            if not ready:
+                continue
+            chunk = os.read(fd, 262144)
+            if not chunk:
+                continue
+            buf += chunk
+            *lines, buf = buf.split(b"\n")
+            for line in lines:
+                p = parse_line(line.decode("utf-8", "replace"), fields)
+                if p:
+                    an.packet(p)
+            if an.pending and time.time() - an.pending[0][0] >= WINDOW:
+                flush_alerts(an, sent)
+    finally:
+        stop_pipeline(procs)
+        save_json(KNOWN, an.known)
+        save({"iface": iface})
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "capture":
+        capture(int(sys.argv[2]) if sys.argv[2].isdigit() else 0)
+    else:
+        main()

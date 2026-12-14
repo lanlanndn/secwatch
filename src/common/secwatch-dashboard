@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
 """Tableau de bord local secwatch : http://127.0.0.1:19990 (Linux et Windows)
 
-Lecture seule, sauf « relancer un contrôle » (POST protégé par un jeton aléatoire
-généré au démarrage, vérification des en-têtes Host et Origin, liste blanche de contrôles).
+Lecture seule, sauf « relancer un contrôle » et « capture réseau » (POST protégés par un
+jeton aléatoire généré au démarrage, vérification des en-têtes Host et Origin, liste blanche).
 Les graphiques de performance viennent de Netdata (127.0.0.1:19999) s'il est installé.
 
   secwatch-dashboard            serveur normal
@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -25,7 +26,7 @@ if "--demo=windows" in sys.argv:
     os.environ["SECWATCH_DEMO_PLATFORM"] = "windows"
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from secwatch_common import (CHECKS, CONF_DIR, HOST, IS_WINDOWS, REPORTS, STATE_ROOT,  # noqa: E402
-                             config, load_json, status_path)
+                             check_state_dir, config, load_json, status_path)
 
 CFG = config()
 BIND = "127.0.0.1"
@@ -38,6 +39,10 @@ DEMO = any(a.startswith("--demo") for a in sys.argv)
 EVENT_CHECK = "events" if IS_WINDOWS else "journal"
 EXTRA_RUN = {"clamav": ("clamav-full", "secwatch-clamav-full.service", "Scan complet"),
              "defender": ("defender-full", "defender-full", "Scan complet")}
+NET = "net" in CHECKS
+CAPTURES = {"net-capture-%d" % s: "secwatch-net-capture@%d.service" % s for s in (30, 60, 300)} if NET else {}
+PCAP_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}_[0-9]+s\.pcapng")
+CONTINUOUS = {"journal", "net"}
 
 _cache = {}
 
@@ -91,8 +96,12 @@ def sched():
         out[k] = {"running": u.get("ActiveState") in ("activating", "active", "reloading"),
                   "next": ts_of(t.get("NextElapseUSecRealtime")),
                   "failed": u.get("Result") not in (None, "", "success")}
-    j = unit_info("secwatch-journal.service", ["ActiveState"])
-    out["journal"] = {"running": j.get("ActiveState") == "active", "next": None, "failed": False}
+    for k in CONTINUOUS & set(CHECKS):
+        j = unit_info("secwatch-%s.service" % k, ["ActiveState"])
+        out[k] = {"running": j.get("ActiveState") == "active", "next": None, "failed": False}
+    for k, unit in CAPTURES.items():
+        u = unit_info(unit, ["ActiveState"])
+        out[k] = {"running": u.get("ActiveState") in ("activating", "active"), "next": None, "failed": False}
     return out
 
 
@@ -100,7 +109,10 @@ def launch(key):
     if IS_WINDOWS:
         from secwatch_win import run_task
         return run_task(key)
-    unit = "secwatch-clamav-full.service" if key == "clamav-full" else CHECKS[key]["unit"]
+    unit = CAPTURES.get(key) or ("secwatch-clamav-full.service" if key == "clamav-full" else CHECKS[key]["unit"])
+    if key in CAPTURES and any(unit_info(u, ["ActiveState"]).get("ActiveState") in ("activating", "active")
+                               for u in CAPTURES.values()):
+        return False, "déjà en cours"
     if unit_info(unit, ["ActiveState"]).get("ActiveState") in ("activating", "active"):
         return False, "déjà en cours"
     subprocess.run(["systemctl", "reset-failed", unit], capture_output=True)
@@ -111,6 +123,7 @@ def launch(key):
 def runnable_keys():
     keys = {k for k, m in CHECKS.items() if m.get("unit") or m.get("task")}
     keys.add("defender-full" if IS_WINDOWS else "clamav-full")
+    keys |= set(CAPTURES)
     return keys
 
 
@@ -152,13 +165,15 @@ def checks(statuses):
         else:
             state = "ok"
         summary = st.get("summary") or "Pas encore de résultat"
+        if k == "net" and st and st.get("learning") and st.get("ok", True):
+            summary += " · apprentissage (24 premières heures)"
         if k == EVENT_CHECK and st:
             mt = st.get("metrics") or {}
             summary = "24 h : %d échec(s) de connexion, %d manque(s) de mémoire, %d clé(s) USB" % (
                 mt.get("j_auth_fail_24h", 0), mt.get("j_oom_24h", 0), mt.get("j_usb_24h", 0))
         item = {"key": k, "label": m["label"], "tool": m["tool"], "state": state, "summary": summary,
                 "last_run": last or None, "next": s.get("next"), "running": bool(s.get("running")),
-                "runnable": k in runnable_keys() and k != EVENT_CHECK, "continuous": k == "journal",
+                "runnable": k in runnable_keys() and k != EVENT_CHECK, "continuous": k in CONTINUOUS,
                 "extra": []}
         if k in EXTRA_RUN:
             ek, _, lbl = EXTRA_RUN[k]
@@ -317,6 +332,7 @@ def resources():
     units = [("netdata.service", "Netdata (performances + graphiques)"),
              ("opensnitchd.service", "OpenSnitch (pare-feu applicatif)"),
              ("secwatch-journal.service", "Veille du journal"),
+             ("secwatch-net.service", "Analyse du réseau (tshark)"),
              ("secwatch-dashboard.service", "Ce tableau de bord"),
              ("cockpit.service", "Cockpit (seulement quand ouvert)")]
     rows = []
@@ -329,7 +345,8 @@ def resources():
                      "mem": int(mem) if mem.isdigit() else None})
     disk = [("Netdata (historique)", du("/var/cache/netdata")),
             ("Signatures ClamAV", du("/var/lib/clamav")),
-            ("Base AIDE + rapports", sum(filter(None, [du(STATE_ROOT), du(REPORTS)])))]
+            ("Base AIDE + rapports", sum(filter(None, [du(STATE_ROOT), du(REPORTS)]))),
+            ("Analyse du réseau + captures", du(check_state_dir("net")) if NET else None)]
     return {"units": rows, "disk": [{"label": l, "bytes": b} for l, b in disk if b],
             "ram_note": "Mémoire comptée par systemd (cache inclus). Les scans nocturnes (AIDE, ClamAV ~1 Go) "
                         "ne consomment de la RAM que pendant leur exécution.",
@@ -346,12 +363,46 @@ def links():
     return out
 
 
+# --------------------------------------------------------------- réseau ---
+
+def capture_dir():
+    return os.path.join(check_state_dir("net"), "captures")
+
+
+def captures():
+    out = []
+    d = capture_dir()
+    try:
+        names = sorted((n for n in os.listdir(d) if PCAP_RE.fullmatch(n)), reverse=True)
+    except OSError:
+        return out
+    for n in names:
+        try:
+            st = os.stat(os.path.join(d, n))
+        except OSError:
+            continue
+        out.append({"name": n, "bytes": st.st_size, "expires": int(st.st_mtime) + 7 * 86400})
+    return out
+
+
+def network(st, caps, sc):
+    """Vue « Réseau » : état publié par secwatch-net (sans son état interne) + captures."""
+    if not NET:
+        return None
+    pub = {k: v for k, v in (st or {}).items() if not k.startswith("_")}
+    return {"status": pub or None, "captures": caps,
+            "capturing": any((sc.get(k) or {}).get("running") for k in CAPTURES),
+            "durations": [int(k.rsplit("-", 1)[1]) for k in CAPTURES]}
+
+
 def state():
     if DEMO:
         return demo_state()
     S = {k: load_json(status_path(k), None) for k in CHECKS}
+    chk = checks(S)
     return {"host": HOST, "now": int(time.time()), "platform": "windows" if IS_WINDOWS else "linux",
-            "checks": checks(S), "details": cached("details", 30, lambda: details(S)),
+            "checks": chk, "details": cached("details", 30, lambda: details(S)),
+            "network": network(S.get("net"), captures(), cached("sched", 5, sched)) if NET else None,
             "alerts": read_alerts(), "resources": cached("res", 60, resources), "links": links()}
 
 
@@ -413,6 +464,7 @@ def demo_state():
         st["checks"] = checks(S)
     finally:
         sched = real
+    st["network"] = network(S.get("net"), demo_data.captures(), demo_data.sched(IS_WINDOWS)) if NET else None
     return st
 
 
@@ -480,7 +532,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"error": "origin"})
         if not secrets.compare_digest(self.headers.get("X-Secwatch-Token", ""), TOKEN):
             return self._send(403, {"error": "token"})
-        m = re.fullmatch(r"/api/run/([a-z-]+)", self.path)
+        p = re.fullmatch(r"/api/pcap/([^/]+)", self.path)
+        if p:
+            return self._pcap(p.group(1))
+        m = re.fullmatch(r"/api/run/([a-z0-9-]+)", self.path)
         if not m or m.group(1) not in runnable_keys():
             return self._send(404, {"error": "unknown check"})
         if DEMO:
@@ -490,6 +545,29 @@ class Handler(BaseHTTPRequestHandler):
         if not ok:
             return self._send(409 if err == "déjà en cours" else 500, {"error": err or "refusé"})
         return self._send(200, {"started": m.group(1)})
+
+
+    def _pcap(self, name):
+        """Téléchargement d'une capture : nom strictement contrôlé, lecture en flux (fichiers jusqu'à 200 Mo)."""
+        if not NET or DEMO or not PCAP_RE.fullmatch(name):
+            return self._send(404, {"error": "capture inconnue"})
+        path = os.path.join(capture_dir(), name)
+        try:
+            f = open(path, "rb")
+        except OSError:
+            return self._send(404, {"error": "capture inconnue"})
+        with f:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.tcpdump.pcap")
+            self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            try:
+                shutil.copyfileobj(f, self.wfile, 1 << 16)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
 
 def main():

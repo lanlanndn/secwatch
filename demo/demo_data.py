@@ -85,15 +85,80 @@ def statuses(windows):
                     "events": [[int(NOW - 5 * H), "usb", "🟠", "kernel", "[sdb] Attached SCSI removable disk"],
                                [int(NOW - 2 * H), "auth_fail", "🔴", "sudo",
                                 "pam_unix(sudo:auth): authentication failure; logname=alice uid=1000 user=alice"]]},
+        "net": network(),
     }
+
+
+def _buckets(seed=3):
+    """Volumes par tranche de 10 min sur 7 jours : chiffré, QUIC, DNS, en clair, autre, paquets."""
+    r = random.Random(seed)
+    out = []
+    start = int(NOW // 600 * 600) - 7 * DAY
+    for i in range(7 * DAY // 600 + 1):
+        t = start + i * 600
+        hour = time.localtime(t).tm_hour
+        day = 1.0 if 8 <= hour <= 23 else 0.08
+        mb = 1 << 20
+        row = [int(r.uniform(4, 30) * day * mb), int(r.uniform(0, 22) * day * mb), int(r.uniform(.05, .2) * mb),
+               int((r.uniform(1, 3) if r.random() < .03 else r.uniform(0, .02)) * mb), int(r.uniform(.1, .8) * mb)]
+        out.append([t] + row + [sum(row) // 900])
+    return out
+
+
+def network():
+    b = _buckets()
+    day = [x for x in b if x[0] >= NOW - DAY]
+    tot = sum(sum(x[1:6]) for x in day)
+    enc = sum(x[1] + x[2] for x in day)
+    return {
+        "last_run": NOW - 40, "ok": True, "iface": "wlan0", "learning": False, "started": NOW - 41 * DAY,
+        "summary": "24 h : %.1f Go analysés, 612 domaine(s) dont 38 nouveau(x), 3 flux en clair, 1 domaine(s) suspect(s)"
+                   % (tot / (1 << 30)),
+        "metrics": {"net_bytes_24h": tot, "net_domains_24h": 612, "net_domains_new_24h": 38,
+                    "net_clear_24h": 3, "net_suspect_24h": 1, "net_arp_conflicts": 0},
+        "totals": {"bytes": tot, "pkts": sum(x[6] for x in day), "enc_pct": round(100 * enc / tot)},
+        "cats": ["chiffre", "quic", "dns", "clair", "autre"], "buckets": b,
+        "attention": [
+            [int(NOW - 2 * H), "urgent", "Domaine au nom aléatoire interrogé : x7k2qp9vd3m1zt.top "
+                                         "(typique d'un logiciel malveillant qui cherche son serveur)"],
+            [int(NOW - 17 * H), "haute", "Identifiants HTTP envoyés en clair vers 192.168.1.30:80"],
+            [int(NOW - 20 * H), "haute", "Requêtes DNS vers un résolveur non configuré : 8.8.8.8 "
+                                         "(un programme contourne le DNS du système)"],
+        ],
+        "clear": [["HTTP", "192.168.1.30:80", 1_250_000, int(NOW - 17 * H)],
+                  ["HTTP", "neverssl.com:80", 34_000, int(NOW - 5 * H)],
+                  ["FTP", "ftp.example.org:21", 8_200, int(NOW - 22 * H)]],
+        "domains_24h": 612, "new_count": 38,
+        "new_domains": [["x7k2qp9vd3m1zt.top", 214, int(NOW - 2 * H), "aléatoire"],
+                        ["cdn.jsdelivr.net", 12, int(NOW - 3 * H), ""],
+                        ["api.openweathermap.org", 48, int(NOW - 6 * H), ""],
+                        ["fonts.gstatic.com", 9, int(NOW - 7 * H), ""],
+                        ["telemetry.vendor-app.example", 96, int(NOW - 16 * H), ""],
+                        ["releases.example-editor.dev", 3, int(NOW - 19 * H), ""]],
+        "suspects": ["x7k2qp9vd3m1zt.top"],
+        "dest": [["googlevideo.com", "QUIC", 2_040_000_000], ["steamcontent.com", "TLS", 960_000_000],
+                 ["github.com", "TLS", 451_000_000], ["claude.ai", "TLS", 325_000_000],
+                 ["tailscale.com", "TLS", 128_000_000], ["192.168.1.30", "HTTP", 1_250_000],
+                 ["x7k2qp9vd3m1zt.top", "TLS", 4_100_000]],
+        "lan": {"gateway": "192.168.1.1", "gw_mac": "3c:a6:2f:5e:81:12", "gw_since": int(NOW - 41 * DAY),
+                "devices": 9, "conflicts": [], "resolvers": ["192.168.1.1"]},
+    }
+
+
+def captures():
+    return [{"name": time.strftime("%Y-%m-%d_%H%M%S", time.localtime(NOW - 2 * H)) + "_60s.pcapng",
+             "bytes": 18_400_000, "expires": int(NOW - 2 * H + 7 * DAY)},
+            {"name": time.strftime("%Y-%m-%d_%H%M%S", time.localtime(NOW - 2 * DAY)) + "_30s.pcapng",
+             "bytes": 6_100_000, "expires": int(NOW - 2 * DAY + 7 * DAY)}]
 
 
 def sched(windows):
     keys = ["integrity", "defender", "updates", "hardening", "ports", "events", "defender-full"] if windows else \
-        ["aide", "clamav", "cve", "rkhunter", "lynis", "ports", "journal", "clamav-full"]
+        ["aide", "clamav", "cve", "rkhunter", "lynis", "ports", "journal", "net", "clamav-full",
+         "net-capture-30", "net-capture-60", "net-capture-300"]
     nxt = {"aide": 17 * H, "clamav": 18 * H, "cve": 2 * H, "rkhunter": 3 * DAY, "lynis": 21 * DAY, "ports": 360,
            "integrity": 17 * H, "defender": 18 * H, "updates": 2 * H, "hardening": 4 * DAY, "events": 180}
-    return {k: {"running": k == "journal", "failed": False, "next": NOW + nxt[k] if k in nxt else None} for k in keys}
+    return {k: {"running": k in ("journal", "net"), "failed": False, "next": NOW + nxt[k] if k in nxt else None} for k in keys}
 
 
 def alerts(windows):
@@ -130,10 +195,12 @@ def resources(windows):
                 "disk_note": "Defender et Windows Update font partie de Windows : non comptés."}
     return {"units": [{"label": "Netdata (performances + graphiques)", "active": True, "mem": 142 << 20},
                       {"label": "Veille du journal", "active": True, "mem": 18 << 20},
+                      {"label": "Analyse du réseau (tshark)", "active": True, "mem": 71 << 20},
                       {"label": "Ce tableau de bord", "active": True, "mem": 27 << 20}],
             "disk": [{"label": "Netdata (historique)", "bytes": 610 << 20},
                      {"label": "Signatures ClamAV", "bytes": 345 << 20},
-                     {"label": "Base AIDE + rapports", "bytes": 61 << 20}],
+                     {"label": "Base AIDE + rapports", "bytes": 61 << 20},
+                     {"label": "Analyse du réseau + captures", "bytes": 27 << 20}],
             "ram_note": "Mémoire comptée par systemd (cache inclus). Les scans nocturnes ne consomment de la RAM que pendant leur exécution.",
             "disk_note": "Historique Netdata plafonné à ~900 Mo (7 j détaillé, 3 mois, 2 ans)."}
 

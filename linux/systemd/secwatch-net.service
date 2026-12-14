@@ -1,0 +1,41 @@
+[Unit]
+Description=secwatch : analyse du réseau (tshark, métadonnées uniquement)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/secwatch/secwatch-net
+LoadCredential=ntfy.env:/etc/secwatch/ntfy.env
+# root réduit à la capture de paquets : aucun autre privilège
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+AmbientCapabilities=
+NoNewPrivileges=yes
+StateDirectory=secwatch-net
+StateDirectoryMode=0700
+UMask=0077
+# tshark lit son profil dans $HOME (/root est masqué par ProtectHome)
+Environment=HOME=/var/lib/secwatch-net
+Restart=on-failure
+RestartSec=120
+Nice=15
+CPUQuota=30%
+MemoryMax=256M
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

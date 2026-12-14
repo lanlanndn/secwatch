@@ -36,6 +36,7 @@ secwatch n'est pas un antivirus de plus. Il **orchestre des outils reconnus**, d
 | **Rootkits** | [rkhunter](https://rkhunter.sourceforge.net/) | (couvert par Defender) | dimanche |
 | **Durcissement** | [Lynis](https://cisofy.com/lynis/) : indice /100 + avertissements | Audit intégré : pare-feu, UAC, BitLocker, Secure Boot, SMBv1, RDP, LSA… indice /100 | mensuel / hebdo |
 | **Ports réseau** | Nouveau service joignable depuis le réseau (`ss`) | Idem (`Get-NetTCPConnection`) | 10 min |
+| **Analyse du réseau** | [tshark](https://www.wireshark.org/docs/man-pages/tshark.html) (métadonnées uniquement) : domaines résolus, trafic en clair, usurpation ARP, domaines aléatoires et tunnels DNS, résolveurs contournés ; capture `.pcapng` à la demande pour Wireshark | — | continu |
 | **Journaux** | journald en continu : échecs de connexion/sudo, verrouillages, OOM, clé USB, comptes modifiés | Journal d'événements : 4625, 4740, 4720-4738, saturation mémoire, disque amovible | continu / 5 min |
 | **Performances** *(facultatif)* | [Netdata](https://github.com/netdata/netdata) local : CPU, RAM, température, batterie, réseau, disque, historique 2 ans | Netdata pour Windows si installé | continu |
 
@@ -45,8 +46,8 @@ secwatch n'est pas un antivirus de plus. Il **orchestre des outils reconnus**, d
 
 Elles arrivent sur le téléphone via **ntfy** (application libre Android/iOS, sans compte) :
 
-- 🔴 **urgente** (sonne même en mode Ne pas déranger) : fichier sensible modifié, nouveau programme au démarrage, menace détectée, protection coupée, nouveau port ouvert, échec de connexion…
-- 🟠 **haute** : changement inexpliqué hors zone sensible, signatures périmées…
+- 🔴 **urgente** (sonne même en mode Ne pas déranger) : fichier sensible modifié, nouveau programme au démarrage, menace détectée, protection coupée, nouveau port ouvert, échec de connexion, usurpation ARP de la passerelle, domaine au nom aléatoire…
+- 🟠 **haute** : changement inexpliqué hors zone sensible, signatures périmées, mot de passe envoyé en clair, DNS qui contourne le résolveur du système…
 - **discrète** : premiers scans de référence, résumé hebdo quand tout va bien.
 
 Limite de 10 messages par heure pour la veille des journaux, regroupement par minute. Chaque alerte est aussi archivée dans le tableau de bord.
@@ -64,11 +65,12 @@ git clone https://github.com/lanlanndn/secwatch.git
 cd secwatch
 sudo ./linux/install.sh                       # installation standard (avec Netdata)
 sudo ./linux/install.sh --no-netdata          # sans les graphiques de performance
+sudo ./linux/install.sh --no-network          # sans l'analyse du réseau (tshark)
 sudo ./linux/install.sh --with-cockpit --with-opensnitch   # + console web Cockpit + pare-feu applicatif
 ```
 
 L'installateur :
-1. installe les paquets (`aide clamav rkhunter lynis` + `arch-audit` / `debsecan`, et `netdata`). Sous **Arch**, AIDE vient de l'AUR : installez-le d'abord (`yay -S aide`) ;
+1. installe les paquets (`aide clamav rkhunter lynis` + `arch-audit` / `debsecan`, `netdata` et `tshark` / `wireshark-cli`). Sous **Arch**, AIDE vient de l'AUR : installez-le d'abord (`yay -S aide`) ;
 2. génère un **sujet ntfy aléatoire** et l'affiche **une fois** : abonnez-vous-y dans l'appli ntfy ;
 3. copie les scripts dans `/usr/local/lib/secwatch`, la configuration dans `/etc/secwatch` (droits `root` uniquement) ;
 4. génère la configuration AIDE pour chaque dossier personnel, installe les unités systemd (durcies : `ProtectSystem`, `NoNewPrivileges`, `DynamicUser` quand c'est possible…) ;
@@ -158,13 +160,31 @@ Serveur ntfy auto-hébergé ou protégé par jeton : éditez `ntfy.env` (`NTFY_S
 
 ```
 src/common/    secwatch_common.py, secwatch-ports, secwatch-report, secwatch-dashboard, dashboard.html
-src/linux/     secwatch-aide, -clamav, -cve, -journal, -rkhunter, -lynis
+src/linux/     secwatch-aide, -clamav, -cve, -journal, -rkhunter, -lynis, -net
 src/windows/   secwatch-integrity, -defender, -updates, -events, -hardening, secwatch_win.py
 linux/         install.sh, update.sh, uninstall.sh, test-alerts.sh, systemd/, conf/, netdata/
 windows/       install.ps1, uninstall.ps1
 demo/          données fictives du mode démo
 tests/         python3 -m unittest discover tests
 ```
+
+### Analyse du réseau (Linux)
+
+Le service `secwatch-net` lit le trafic de l'interface principale (Wi-Fi ou Ethernet) avec `dumpcap`, le passe à `tshark` **en mémoire**, et ne garde que des métadonnées : noms DNS demandés, adresses et ports, nom TLS (SNI), volumes par protocole, couples IP / MAC du réseau local. **Aucun contenu n'est enregistré.** Le tableau de bord gagne un onglet « Réseau » :
+
+- volume par protocole (chiffré, QUIC, DNS, en clair) sur 1 h, 24 h ou 7 jours ;
+- nouveaux domaines (jamais résolus avant sur la machine), principales destinations ;
+- trafic en clair (HTTP, FTP, Telnet, POP3…) et état du réseau local (passerelle, appareils, conflits ARP) ;
+- bouton **« Capturer maintenant »** (30 s, 60 s ou 5 min) : fichier `.pcapng` complet à ouvrir dans Wireshark, lisible par root seulement, supprimé après 7 jours (10 fichiers et 200 Mo par capture au plus).
+
+| Alerte | Quand |
+|---|---|
+| 🔴 Usurpation ARP | la passerelle répond avec une autre adresse MAC pendant la même connexion (changer de réseau ne déclenche rien) |
+| 🔴 Domaine aléatoire / tunnel DNS | nom typique d'un logiciel malveillant qui cherche son serveur, ou requêtes aux sous-domaines longs et aléatoires |
+| 🟠 Identifiants en clair | en-tête HTTP `Authorization`, `PASS` FTP ou POP3, session Telnet (le secret lui-même n'est jamais conservé) |
+| 🟠 Résolveur contourné | requêtes DNS envoyées à un serveur qui n'est pas celui du système |
+
+Les 24 premières heures servent d'apprentissage : tous les domaines y sont « nouveaux ». Réglages dans `[network]` de `secwatch.ini` (interface, domaines à ignorer, résolveurs autorisés). Limites : le DNS chiffré (DoH, DoT) d'un navigateur n'est pas visible, et l'origine d'un paquet (quel programme) n'est pas connue. Le service tourne en root réduit aux seuls droits de capture (`CAP_NET_RAW`, `CAP_NET_ADMIN`), avec 30 % d'un cœur et 256 Mo de RAM au plus.
 
 ### Sécurité du tableau de bord
 
@@ -175,7 +195,7 @@ tests/         python3 -m unittest discover tests
 
 ### Ressources
 
-Linux : ~50 Mo de RAM en permanence (veille du journal + tableau de bord), plus Netdata (~150 Mo) s'il est installé. Les scans nocturnes tournent en priorité minimale (CPU et disque). Disque : ~400 Mo de signatures ClamAV, ~60 Mo de base AIDE, historique Netdata plafonné à ~900 Mo.
+Linux : ~50 Mo de RAM en permanence (veille du journal + tableau de bord), plus Netdata (~150 Mo) s'il est installé, et l'analyse du réseau (~60 à 120 Mo, un peu de CPU proportionnel au trafic). Les scans nocturnes tournent en priorité minimale (CPU et disque). Disque : ~400 Mo de signatures ClamAV, ~60 Mo de base AIDE, historique Netdata plafonné à ~900 Mo.
 Windows : le tableau de bord (~30 Mo) ; les contrôles ne consomment que pendant leur exécution.
 
 ---

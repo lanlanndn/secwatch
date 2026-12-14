@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # secwatch — installation Linux (à lancer avec sudo). Idempotent : peut être relancé.
 #
-#   sudo ./linux/install.sh [--no-netdata] [--with-cockpit] [--with-opensnitch]
+#   sudo ./linux/install.sh [--no-netdata] [--no-network] [--with-cockpit] [--with-opensnitch]
 #
 # Distributions prises en charge : Arch (et dérivées), Debian/Ubuntu (et dérivées),
 # Fedora/RHEL (et dérivées). Nécessite systemd et Python 3.8+.
@@ -9,10 +9,11 @@ set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "À lancer avec sudo." >&2; exit 1; }
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LIB=/usr/local/lib/secwatch
-NETDATA=1 COCKPIT=0 OPENSNITCH=0
+NETDATA=1 NETWORK=1 COCKPIT=0 OPENSNITCH=0
 for a in "$@"; do
   case $a in
     --no-netdata) NETDATA=0 ;;
+    --no-network) NETWORK=0 ;;
     --with-cockpit) COCKPIT=1 ;;
     --with-opensnitch) OPENSNITCH=1 ;;
     -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
@@ -43,6 +44,7 @@ case $FAMILY in
   arch)
     PKGS=(clamav rkhunter lynis arch-audit)
     ((NETDATA)) && PKGS+=(netdata)
+    ((NETWORK)) && PKGS+=(wireshark-cli)
     ((COCKPIT)) && EXTRA+=(cockpit)
     ((OPENSNITCH)) && EXTRA+=(opensnitch)
     pacman -S --needed --noconfirm "${PKGS[@]}" "${EXTRA[@]}"
@@ -55,14 +57,17 @@ case $FAMILY in
     export DEBIAN_FRONTEND=noninteractive
     PKGS=(aide clamav clamav-freshclam rkhunter lynis debsecan)
     ((NETDATA)) && PKGS+=(netdata)
+    ((NETWORK)) && PKGS+=(tshark)
     ((COCKPIT)) && EXTRA+=(cockpit)
     ((OPENSNITCH)) && EXTRA+=(opensnitch)
+    echo 'wireshark-common wireshark-common/install-setuid boolean false' | debconf-set-selections
     apt-get update -q
     apt-get install -y -q "${PKGS[@]}"
     for p in "${EXTRA[@]}"; do apt-get install -y -q "$p" || warn "$p indisponible dans vos dépôts, ignoré"; done ;;
   fedora)
     PKGS=(aide clamav clamav-update rkhunter lynis)
     ((NETDATA)) && PKGS+=(netdata)
+    ((NETWORK)) && PKGS+=(wireshark-cli)
     ((COCKPIT)) && EXTRA+=(cockpit)
     ((OPENSNITCH)) && EXTRA+=(opensnitch)
     dnf install -y "${PKGS[@]}" || { warn "certains paquets manquent (Lynis/rkhunter/netdata sont dans EPEL sur RHEL)"; dnf install -y aide clamav clamav-update; }
@@ -190,11 +195,18 @@ else
   step "7/9 OpenSnitch : ignoré"
 fi
 
-step "8/9 Timers et veille du journal"
+step "8/9 Timers, veille du journal et analyse du réseau"
 systemctl enable --now secwatch-aide.timer secwatch-cve.timer secwatch-rkhunter.timer \
   secwatch-lynis.timer secwatch-publish.timer secwatch-digest.timer secwatch-ports.timer \
   secwatch-clamav.timer secwatch-clamav-full.timer
 systemctl enable --now secwatch-journal.service secwatch-dashboard.service
+if ((NETWORK)) && command -v tshark >/dev/null && command -v dumpcap >/dev/null; then
+  systemctl enable --now secwatch-net.service
+elif ((NETWORK)); then
+  warn "tshark introuvable : analyse du réseau non activée (installez-le puis relancez ce script)"
+else
+  systemctl disable --now secwatch-net.service 2>/dev/null || true
+fi
 
 step "9/9 Test ntfy puis premiers scans (en arrière-plan)"
 $LIB/secwatch-report test && echo "  Message de test envoyé : vérifiez votre téléphone."

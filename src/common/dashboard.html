@@ -88,6 +88,23 @@ tr:last-child td{border-bottom:0}
 .toast{position:fixed;bottom:16px;right:16px;background:var(--text);color:var(--bg);padding:10px 14px;border-radius:8px;font-size:15px;opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.on{opacity:1}
 .tt{position:fixed;pointer-events:none;background:var(--text);color:var(--bg);font-size:12px;padding:4px 7px;border-radius:5px;display:none;z-index:9;white-space:nowrap}
+.g-kpi{grid-template-columns:repeat(auto-fill,minmax(170px,1fr))}
+.kpi .lbl{color:var(--muted);font-size:12px}
+.kpi .v{font-size:26px;font-weight:650;font-variant-numeric:tabular-nums;margin-top:2px}
+.kpi .s{font-size:12px;color:var(--muted)}
+.tag{display:inline-block;padding:1px 7px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
+.t-bad{background:color-mix(in srgb,var(--bad) 15%,transparent);color:var(--bad)}
+.t-warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}
+.t-ok{background:color-mix(in srgb,var(--ok) 15%,transparent);color:var(--ok)}
+.t-info{background:color-mix(in srgb,var(--info) 15%,transparent);color:var(--info)}
+.t-muted{background:var(--panel2);color:var(--muted)}
+.stack{display:flex;align-items:flex-end;gap:1px;height:130px;margin-top:10px}
+.stack .col{flex:1;display:flex;flex-direction:column-reverse;min-width:0;height:100%}
+.stack .col div{width:100%;flex:none}
+.axis{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-top:4px}
+.note{border-left:3px solid var(--warn);padding:8px 12px;background:var(--panel2);border-radius:0 8px 8px 0;font-size:13px;margin-top:12px}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.nowrap{white-space:nowrap}
 @media (max-width:640px){.g-charts,.g-2{grid-template-columns:1fr}.top .meta{display:none}.alert .when{width:70px}}
 </style>
 </head>
@@ -104,6 +121,7 @@ tr:last-child td{border-bottom:0}
     <nav id="nav">
       <a href="#vue" data-s="vue" class="on">Vue d'ensemble</a>
       <a href="#perf" data-s="perf">Performances</a>
+      <a href="#reseau" data-s="reseau" id="nav-reseau" style="display:none">Réseau</a>
       <a href="#alertes" data-s="alertes">Alertes</a>
       <a href="#details" data-s="details">Détails des contrôles</a>
       <a href="#ressources" data-s="ressources">Ressources</a>
@@ -132,6 +150,17 @@ tr:last-child td{border-bottom:0}
     </div>
     <div class="grid g-charts" id="charts"></div>
     <p class="empty" id="no-netdata" style="display:none">Netdata n'est pas joignable sur cette machine : installez-le pour obtenir l'historique des performances (facultatif).</p>
+  </section>
+
+  <section id="s-reseau">
+    <div class="row" style="margin-bottom:14px">
+      <h2 style="margin:0">Analyse du réseau</h2>
+      <span id="net-state"></span>
+      <span class="muted" style="font-size:12px">métadonnées uniquement · aucun contenu enregistré</span>
+      <div class="spacer" style="flex:1"></div>
+      <div class="seg" id="net-ranges"><button data-r="3600">1 h</button><button data-r="86400" class="on">24 h</button><button data-r="604800">7 j</button></div>
+    </div>
+    <div id="net-body"></div>
   </section>
 
   <section id="s-alertes">
@@ -282,6 +311,119 @@ function renderRes(){
   $("#res-disk").replaceChildren(...disk);
 }
 
+/* ---------- réseau ---------- */
+let NET_RANGE = 86400;
+const NET_CATS = [["TLS, SSH, VPN","var(--c1)"],["QUIC","var(--c4)"],["DNS","var(--c2)"],["En clair","var(--warn)"],["Autre","var(--muted)"]];
+const LEVEL = {urgent:["urgent","t-bad"], haute:["haute","t-warn"], info:["info","t-info"]};
+function kpi(label, value, sub, color){
+  return h("div",{class:"card kpi"}, h("div",{class:"lbl"},label), h("div",{class:"v",style:color?`color:${color}`:null}, value), h("div",{class:"s"}, sub));
+}
+function netCard(title, sub, ...kids){
+  return h("div",{class:"card"}, h("h2",{style:"margin-top:0"}, title), sub?h("div",{class:"muted",style:"font-size:12px;margin:-6px 0 10px"}, sub):null, ...kids);
+}
+function stackChart(buckets){
+  const now = S.now, span = NET_RANGE, step = span>86400 ? 3600 : (span>3600 ? 600 : 600);
+  const from = Math.floor((now-span)/step)*step, n = Math.ceil(span/step);
+  const cols = Array.from({length:n}, ()=>[0,0,0,0,0]);
+  for (const r of buckets){ const i=Math.floor((r[0]-from)/step); if(i>=0&&i<n) for(let j=0;j<5;j++) cols[i][j]+=r[j+1]; }
+  const max = Math.max(1, ...cols.map(c=>c.reduce((a,b)=>a+b,0)));
+  const box = h("div",{class:"stack"});
+  cols.forEach((c,i)=>{ const col=h("div",{class:"col"}); const t=from+i*step;
+    c.forEach((v,j)=>{ if(v) col.append(h("div",{style:`height:${v/max*100}%;background:${NET_CATS[j][1]}`})); });
+    col.addEventListener("mousemove",e=>{ const tt=$("#tt"); tt.textContent=fdate(t)+" · "+c.map((v,j)=>v?NET_CATS[j][0]+" "+bytes(v):"").filter(Boolean).join(" · ") || fdate(t)+" · rien";
+      tt.style.display="block"; tt.style.left=Math.min(e.clientX+12, innerWidth-tt.offsetWidth-8)+"px"; tt.style.top=(e.clientY-30)+"px"; });
+    col.addEventListener("mouseleave",()=>{ $("#tt").style.display="none"; });
+    box.append(col); });
+  const lf = t => span>86400 ? fdate(t).split(" ")[0] : fdate(t).split(" ")[1];
+  const ticks = [0,.25,.5,.75,1].map(f=>h("span",{}, lf(from+f*span)));
+  return [h("div",{class:"legend"}, NET_CATS.map(([n,c])=>h("span",{}, h("i",{style:`background:${c}`}), n))), box, h("div",{class:"axis"}, ticks)];
+}
+async function capture(sec){
+  if (!confirm(`Capturer tout le trafic pendant ${sec} s ?\nLe fichier contiendra le contenu réel des échanges non chiffrés.`)) return;
+  try{
+    const r = await fetch("/api/run/net-capture-"+sec, {method:"POST", headers:{"X-Secwatch-Token":TOKEN}});
+    const j = await r.json(); toast(r.ok ? `Capture de ${sec} s lancée` : `Capture : ${j.error||"refusée"}`);
+  }catch(e){ toast("Serveur injoignable"); }
+  setTimeout(load, 1500); setTimeout(load, (sec+5)*1000);
+}
+async function download(name){
+  try{
+    const r = await fetch("/api/pcap/"+encodeURIComponent(name), {method:"POST", headers:{"X-Secwatch-Token":TOKEN}});
+    if (!r.ok){ toast("Téléchargement refusé"); return; }
+    const url = URL.createObjectURL(await r.blob());
+    const a = h("a",{href:url, download:name}); document.body.append(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 60000);
+  }catch(e){ toast("Serveur injoignable"); }
+}
+let CAP_SEC = 60;
+function renderNet(){
+  const N = S.network;
+  $("#nav-reseau").style.display = N ? "" : "none";
+  if (!N) return;
+  const st = N.status, body = $("#net-body");
+  const chk = (S.checks||[]).find(c=>c.key==="net") || {};
+  const run = chk.running;
+  $("#net-state").replaceChildren(h("span",{class:"tag "+(run&&st&&st.ok?"t-ok":"t-bad")},
+    run ? "● capture active"+(st&&st.iface?" · "+st.iface:"") : "● service arrêté"));
+  if (!st){ body.replaceChildren(h("div",{class:"card empty"},
+    "Pas encore de données. Le service secwatch-net démarre avec secwatch (il nécessite tshark : paquet wireshark-cli ou tshark).")); return; }
+  const T = st.totals||{}, L = st.lan||{};
+  const arpBad = (st.attention||[]).some(a=>a[1]==="urgent" && /ARP/.test(a[2]) && a[0] > S.now-86400);
+  const days = L.gw_since ? Math.max(0, Math.round((S.now-L.gw_since)/86400)) : null;
+  const sus = (st.suspects||[]).length;
+  const kids = [];
+  if (!st.ok) kids.push(h("div",{class:"note",style:"border-color:var(--bad);margin:0 0 12px"}, st.summary));
+  if (st.learning) kids.push(h("div",{class:"note",style:"border-color:var(--info);margin:0 0 12px"},
+    "Apprentissage : pendant les 24 premières heures, tous les domaines sont « nouveaux ». La détection des menaces est déjà active."));
+  kids.push(h("div",{class:"grid g-kpi"},
+    kpi("Trafic analysé (24 h)", bytes(T.bytes||0), `${(T.pkts||0).toLocaleString("fr-FR")} paquets`+(T.enc_pct!=null?` · ${T.enc_pct} % chiffré`:"")),
+    kpi("Domaines résolus", String(st.domains_24h||0), st.learning?"référence en cours":h("span",{}, h("b",{style:"color:var(--info)"}, String(st.new_count||0)), " vus pour la première fois")),
+    kpi("Trafic en clair", String((st.clear||[]).length), "destinations HTTP / FTP / Telnet…", (st.clear||[]).length?"var(--warn)":null),
+    kpi("Passerelle (ARP)", arpBad?"Alerte":(L.gw_mac?"Stable":"—"), arpBad?"adresse MAC changée : voir ci-dessous":(days!=null?`même adresse MAC depuis ${days} j`:"pas encore observée"), arpBad?"var(--bad)":(L.gw_mac?"var(--ok)":null)),
+    kpi("Domaines suspects", String(sus), "nom aléatoire ou tunnel DNS", sus?"var(--bad)":"var(--ok)")));
+  kids.push(h("h2",{}, "Volume par protocole"), h("div",{class:"card"}, ...stackChart(st.buckets||[])));
+
+  const g = h("div",{class:"grid g-2",style:"margin-top:12px"});
+  g.append(netCard("Points d'attention", "Ce qui a déclenché une alerte, le plus récent en premier",
+    table(["Niveau","Constat","Quand"], (st.attention||[]).map(a=>{ const [t,c]=LEVEL[a[1]]||[a[1],"t-muted"];
+      return [h("span",{class:"tag "+c},t), a[2], {cls:"muted nowrap", v:ago(a[0])}]; }), "Rien à signaler ✅")));
+  g.append(netCard("Trafic en clair", "Données lisibles par n'importe qui sur le même réseau (24 h)",
+    table(["Protocole","Destination","Volume","Dernier"], (st.clear||[]).map(c=>[h("span",{class:"tag t-warn"},c[0]), mono(c[1]), bytes(c[2]), {cls:"muted nowrap", v:ago(c[3])}]),
+      "Aucun échange en clair ✅"),
+    (st.clear||[]).length ? h("div",{class:"muted",style:"font-size:12px;margin-top:8px"},
+      "Le réseau local est inclus : un appareil domestique en HTTP est courant, et sans danger s'il ne reçoit pas de mot de passe.") : null));
+  const nd = st.new_domains||[];
+  const flagTag = f => f ? h("span",{class:"tag t-bad"}, f) : "";
+  const ndRows = nd.map(d=>[mono(d[0]), String(d[1]), {cls:"muted nowrap", v:ago(d[2])}, flagTag(d[3])]);
+  const ndc = netCard("Nouveaux domaines (24 h)", st.learning ? "Apprentissage en cours : la liste se stabilise après 24 h" : `Jamais résolus avant sur cette machine · ${st.new_count||0} au total`,
+    table(["Domaine","Requêtes","Première fois",""], ndRows.slice(0,8), "Aucun nouveau domaine"));
+  if (ndRows.length>8) ndc.append(h("details",{style:"margin-top:10px"}, h("summary",{style:"cursor:pointer;font-size:15px"}, `Voir les ${ndRows.length-8} autres`),
+    table(["Domaine","Requêtes","Première fois",""], ndRows.slice(8), "")));
+  g.append(ndc);
+  const D = st.dest||[], dmax = Math.max(1, ...D.map(d=>d[2]));
+  g.append(netCard("Principales destinations", "Par volume échangé, 2 derniers jours · nom tiré du DNS ou du certificat TLS",
+    ...(D.length ? D.map(([n,p,b])=>h("div",{style:"padding:6px 0;border-bottom:1px solid var(--line)"},
+      h("div",{style:"display:flex;justify-content:space-between;gap:8px"}, h("span",{class:"mono",style:"word-break:break-all"}, n, h("span",{class:"muted"}, " · "+p)), h("b",{style:"font-variant-numeric:tabular-nums;white-space:nowrap"}, bytes(b))),
+      h("div",{class:"meter"}, h("div",{style:`width:${Math.max(1,b/dmax*100)}%`})))) : [h("div",{class:"empty"},"Pas encore de données")])));
+  g.append(netCard("Réseau local", st.iface ? "Interface "+st.iface : "",
+    h("div",{class:"kv"}, h("span",{},"Passerelle"), h("b",{class:"mono"}, (L.gateway||"—")+(L.gw_mac?" · "+L.gw_mac:""))),
+    h("div",{class:"kv"}, h("span",{},"Adresse MAC de la passerelle"), h("b",{style:`color:${arpBad?"var(--bad)":"var(--ok)"}`}, arpBad?"CHANGÉE":(days!=null?`inchangée depuis ${days} j`:"—"))),
+    h("div",{class:"kv"}, h("span",{},"Appareils vus (ARP)"), h("b",{}, String(L.devices||0))),
+    h("div",{class:"kv"}, h("span",{},"Conflits d'adresse"), h("b",{style:`color:${(L.conflicts||[]).length?"var(--warn)":"var(--ok)"}`}, (L.conflicts||[]).length ? L.conflicts.join(", ") : "0")),
+    h("div",{class:"kv"}, h("span",{},"Résolveurs DNS du système"), h("b",{class:"mono"}, (L.resolvers||[]).join(", ")||"—"))));
+  const seg = h("div",{class:"seg"}, (N.durations||[]).map(d=>{ const b=h("button",{class:d===CAP_SEC?"on":null}, d>=60?`${d/60} min`:`${d} s`);
+    b.onclick=()=>{ CAP_SEC=d; renderNet(); }; return b; }));
+  g.append(netCard("Capture pour Wireshark", "Enregistre tout le trafic dans un fichier .pcapng à ouvrir dans Wireshark",
+    h("div",{class:"row"}, seg, h("button",{style:"border-color:var(--accent);color:var(--accent)", onclick:()=>capture(CAP_SEC), disabled:N.capturing?"":null}, N.capturing?"Capture en cours…":"● Capturer maintenant")),
+    h("div",{style:"height:12px"}),
+    table(["Fichier","Taille","Expire",""], (N.captures||[]).map(c=>[mono(c.name), bytes(c.bytes), {cls:"muted nowrap", v:ago(c.expires)}, h("button",{style:"white-space:nowrap",onclick:()=>download(c.name)},"Télécharger")]), "Aucune capture pour l'instant."),
+    h("div",{class:"note"}, "Une capture contient le contenu réel des échanges non chiffrés (pages HTTP, cookies, mots de passe en clair). Elle reste sur cette machine, lisible par root seulement, et est supprimée après 7 jours.")));
+  kids.push(g);
+  body.replaceChildren(...kids);
+}
+document.querySelectorAll("#net-ranges button").forEach(b=>b.onclick=()=>{ NET_RANGE=+b.dataset.r;
+  document.querySelectorAll("#net-ranges button").forEach(x=>x.classList.toggle("on",x===b)); renderNet(); });
+
 /* ---------- graphiques ---------- */
 let PERF=null;
 const CH = [
@@ -354,11 +496,11 @@ async function load(){
   try{
     S = await (await fetch("/api/state")).json();
     $("#host").textContent="· "+S.host;
-    renderChecks(); renderAlerts(); renderDetails(); renderRes();
+    renderChecks(); renderAlerts(); renderDetails(); renderRes(); renderNet();
     $("#updated").textContent="Mis à jour "+fdate(S.now).split(" ")[1];
   }catch(e){ $("#updated").textContent="Serveur injoignable"; }
 }
-show((location.hash||"#vue").slice(1) in {vue:1,perf:1,alertes:1,details:1,ressources:1} ? location.hash.slice(1)||"vue" : "vue");
+show((location.hash||"#vue").slice(1) in {vue:1,perf:1,reseau:1,alertes:1,details:1,ressources:1} ? location.hash.slice(1)||"vue" : "vue");
 load(); loadMini();
 setInterval(load, 30000); setInterval(loadMini, 60000);
 setInterval(()=>{ if($("#s-perf").classList.contains("on")) loadPerf(); }, 120000);

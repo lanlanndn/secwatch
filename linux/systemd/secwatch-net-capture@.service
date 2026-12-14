@@ -1,0 +1,26 @@
+[Unit]
+Description=secwatch : capture réseau de %i s pour Wireshark (.pcapng)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/secwatch/secwatch-net capture %i
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+AmbientCapabilities=
+NoNewPrivileges=yes
+StateDirectory=secwatch-net
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=10min
+Nice=10
+MemoryMax=128M
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK
+IPAddressDeny=any

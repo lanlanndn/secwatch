@@ -74,6 +74,114 @@ class Windows(unittest.TestCase):
         self.assertTrue(integ.image_from_cmd("\\??\\C:\\drv\\a.sys").startswith("C:\\drv"))
 
 
+class Net(unittest.TestCase):
+    LOCAL, GW, GW_MAC = "10.0.0.5", "10.0.0.1", "aa:aa:aa:aa:aa:01"
+
+    def setUp(self):
+        self.net = load("src/linux/secwatch-net", "net")
+        self.an = self.net.Analyzer()
+        self.an.set_network({self.LOCAL}, {self.GW}, self.GW, self.GW_MAC)
+        self.t = 1765700000
+
+    def feed(self, **kw):
+        """Simule une ligne tshark : les points des noms de champs deviennent des _."""
+        fields = self.net.FIELDS
+        kw.setdefault("frame_time_epoch", str(self.t))
+        kw.setdefault("frame_len", "100")
+        line = "\t".join(kw.get(f.replace(".", "_"), "") for f in fields)
+        self.an.packet(self.net.parse_line(line, fields))
+
+    def texts(self):
+        return [a[2] for a in self.an.take_alerts()]
+
+    def test_categories(self):
+        c = self.net.category
+        self.assertEqual(c("eth:ethertype:ip:tcp:tls"), "chiffre")
+        self.assertEqual(c("eth:ethertype:ip:udp:quic"), "quic")
+        self.assertEqual(c("eth:ethertype:ip:udp:dns"), "dns")
+        self.assertEqual(c("eth:ethertype:ip:tcp:http"), "clair")
+        self.assertEqual(c("eth:ethertype:ip:tcp"), "autre")
+        self.assertEqual(self.net.registrable("a.b.example.co.uk"), "example.co.uk")
+        self.assertEqual(self.net.registrable("rr3---sn-x.googlevideo.com"), "googlevideo.com")
+
+    def test_random_names(self):
+        for w in ("x7k2qp9vd3m1zt", "qwxkzjhvbnmtrp", "kqzbvhgtwxmdl"):
+            self.assertTrue(self.net.looks_random(w), w)
+        for w in ("googleusercontent", "msftconnecttest", "cloudflareinsights", "googlesyndication",
+                  "stackoverflow", "digitalocean", "1password", "xn--80ak6aa92e", "sentry-cdn"):
+            self.assertFalse(self.net.looks_random(w), w)
+
+    def test_dns(self):
+        q = dict(frame_protocols="eth:ethertype:ip:udp:dns", ip_src=self.LOCAL, udp_srcport="5000",
+                 udp_dstport="53", dns_flags_response="False")
+        self.feed(ip_dst=self.GW, dns_qry_name="www.example.com", **q)
+        self.feed(ip_dst=self.GW, dns_qry_name="printer.local", **q)
+        self.assertEqual(self.texts(), [])
+        self.feed(ip_dst=self.GW, dns_qry_name="x7k2qp9vd3m1zt.top", **q)
+        self.feed(ip_dst="8.8.8.8", dns_qry_name="www.example.com", **q)
+        self.feed(ip_dst="8.8.8.8", dns_qry_name="www.example.org", **q)  # une seule alerte par résolveur
+        t = self.texts()
+        self.assertEqual(len(t), 2)
+        self.assertIn("x7k2qp9vd3m1zt.top", t[0])
+        self.assertIn("8.8.8.8", t[1])
+        st, _ = self.an.status(now=self.t + 60)
+        self.assertEqual(st["domains_24h"], 3)  # printer.local ignoré
+        self.assertEqual(st["suspects"], ["x7k2qp9vd3m1zt.top"])
+
+    def test_resolver_refresh(self):
+        self.an.resolvers_refresh = lambda: {self.GW, "9.9.9.9"}  # réseau qui vient de changer
+        self.feed(frame_protocols="eth:ethertype:ip:udp:dns", ip_src=self.LOCAL, ip_dst="9.9.9.9",
+                  udp_srcport="5000", udp_dstport="53", dns_flags_response="0", dns_qry_name="example.com")
+        self.assertEqual(self.texts(), [])
+
+    def test_cleartext_secret_never_stored(self):
+        self.feed(frame_protocols="eth:ethertype:ip:udp:dns", ip_src=self.GW, ip_dst=self.LOCAL,
+                  udp_srcport="53", udp_dstport="5001", dns_flags_response="True",
+                  dns_qry_name="intranet.example.com", dns_a="192.0.2.7")
+        self.feed(frame_protocols="eth:ethertype:ip:tcp:http", ip_src=self.LOCAL, ip_dst="192.0.2.7",
+                  tcp_srcport="40000", tcp_dstport="80", http_authorization="Basic dXNlcjpzZWNyZXQ=")
+        self.feed(frame_protocols="eth:ethertype:ip:tcp", frame_len="1500", ip_src="192.0.2.7",
+                  ip_dst=self.LOCAL, tcp_srcport="80", tcp_dstport="40000")
+        t = self.texts()
+        self.assertEqual(len(t), 1)
+        self.assertIn("intranet.example.com:80", t[0])
+        st, _ = self.an.status(now=self.t + 60)
+        self.assertEqual(st["clear"][0][:3], ["HTTP", "intranet.example.com:80", 1600])  # suite du flux comptée
+        self.assertNotIn("dXNlcjpzZWNyZXQ", json.dumps(st))
+
+    def test_arp_spoofing(self):
+        arp = dict(frame_protocols="eth:ethertype:arp", arp_opcode="2", arp_src_proto_ipv4=self.GW)
+        self.feed(arp_src_hw_mac=self.GW_MAC, **arp)
+        self.assertEqual(self.texts(), [])
+        self.feed(arp_src_hw_mac="bb:bb:bb:bb:bb:02", **arp)
+        t = self.texts()
+        self.assertEqual(len(t), 1)
+        self.assertIn("bb:bb:bb:bb:bb:02", t[0])
+        # nouveau réseau, même adresse de passerelle : nouvelle référence, pas d'alerte
+        self.an.set_network({self.LOCAL}, {self.GW}, "192.168.1.1")
+        self.an.set_network({self.LOCAL}, {self.GW}, self.GW, "cc:cc:cc:cc:cc:03")
+        self.feed(arp_src_hw_mac="cc:cc:cc:cc:cc:03", **arp)
+        self.assertEqual(self.texts(), [])
+
+    def test_state_roundtrip(self):
+        self.feed(frame_protocols="eth:ethertype:ip:tcp:tls", ip_src=self.LOCAL, ip_dst="198.51.100.1",
+                  tcp_srcport="40001", tcp_dstport="443", tls_handshake_extensions_server_name="api.example.net")
+        st, m = self.an.status(now=self.t + 60)
+        again = self.net.Analyzer(json.loads(json.dumps(st)), dict(self.an.known))
+        st2, m2 = again.status(now=self.t + 60)
+        self.assertEqual(m, m2)
+        self.assertEqual(st2["dest"][0][:2], ["example.net", "TLS"])
+
+    def test_default_route(self):
+        route = ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n"
+                 "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\n"
+                 "eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\n"
+                 "eth0\t0000000A\t00000000\t0001\t0\t0\t100\t00FFFFFF\n")
+        self.assertEqual(self.net.default_route(route), ("eth0", "10.0.0.1"))
+        self.assertEqual(self.net.arp_cache("10.0.0.1", "IP address HW type Flags HW address Mask Device\n"
+                                            "10.0.0.1 0x1 0x2 AA:BB:CC:DD:EE:FF * eth0\n"), "aa:bb:cc:dd:ee:ff")
+
+
 class Dashboard(unittest.TestCase):
     def state(self, platform):
         code = ("import sys,json,importlib.machinery as m,importlib.util as u;"
@@ -86,14 +194,18 @@ class Dashboard(unittest.TestCase):
     def test_demo_linux(self):
         s = self.state("linux")
         self.assertEqual(s["platform"], "linux")
-        self.assertEqual(len(s["checks"]), 7)
+        self.assertEqual(len(s["checks"]), 8)
         self.assertTrue(all(c["state"] == "ok" for c in s["checks"]))
+        net = s["network"]
+        self.assertEqual(net["durations"], [30, 60, 300])
+        self.assertFalse([k for k in net["status"] if k.startswith("_")])
 
     def test_demo_windows(self):
         s = self.state("windows")
         self.assertEqual(s["platform"], "windows")
         self.assertEqual({c["key"] for c in s["checks"]},
                          {"integrity", "defender", "updates", "hardening", "ports", "events"})
+        self.assertIsNone(s["network"])
 
 
 if __name__ == "__main__":
